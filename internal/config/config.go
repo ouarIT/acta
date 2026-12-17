@@ -25,21 +25,24 @@ type Config struct {
 	Profile string `json:"profile"` // "desktop" or "laptop"
 
 	// Output and storage
-	OutputDir     string `json:"output_dir"`
-	KeepAudio     bool   `json:"keep_audio"`
-	SpeakerSelf   string `json:"speaker_self"`
-	SpeakerRemote string `json:"speaker_remote"`
+	OutputDir        string `json:"output_dir"`
+	KeepAudio        bool   `json:"keep_audio"`
+	ArchiveAudioMono bool   `json:"archive_audio_mono"`
+	SpeakerSelf      string `json:"speaker_self"`
+	SpeakerRemote    string `json:"speaker_remote"`
 
 	// ASR (CrispASR + Cohere Transcribe 2 / Nano)
-	ASRBinary       string `json:"asr_binary"`
-	ASRBackend      string `json:"asr_backend"`                // "cohere_v2"
-	ASRModelPath    string `json:"asr_model_path"`             // path to GGUF weights
-	ASRGpuBackend   string `json:"asr_gpu_backend"`            // "vulkan", "cpu", or "auto"
-	ASRLanguage     string `json:"asr_language"`               // ISO-639-1 code, e.g. "en" or "es"
-	SummaryLanguage string `json:"summary_language,omitempty"` // "en" (default), "es", or "auto"
-	ASRMode         string `json:"asr_mode"`                   // "clean" or "verbatim"
-	ASRThreads      int    `json:"asr_threads"`
-	ASRVADEnabled   bool   `json:"asr_vad_enabled"`
+	ASRBinary           string `json:"asr_binary"`
+	ASRBackend          string `json:"asr_backend"`                      // "cohere_v2"
+	ASRModelPath        string `json:"asr_model_path"`                   // path to GGUF weights
+	ASRGpuBackend       string `json:"asr_gpu_backend"`                  // "vulkan", "cpu", or "auto"
+	ASRLanguage         string `json:"asr_language"`                     // ISO-639-1 code (e.g. "en", "es") or "auto"
+	SummaryLanguage     string `json:"summary_language,omitempty"`       // "en" (default), "es", or "auto"
+	ASRMode             string `json:"asr_mode"`                         // "clean" or "verbatim"
+	ASRThreads          int    `json:"asr_threads"`
+	ASRVADEnabled       bool   `json:"asr_vad_enabled"`
+	ASRDiarize          bool   `json:"asr_diarize"`                      // optional local speaker diarization (no persistent biometrics)
+	ASRDiarizeModelPath string `json:"asr_diarize_model_path,omitempty"` // path to sortformer GGUF weights (optional)
 
 	// LLM endpoints tried in order (OpenAI-compatible: Ollama, vLLM, llama-server)
 	LLMEndpoints  []LLMEndpoint `json:"llm_endpoints"`
@@ -123,12 +126,20 @@ func SocketPath() string {
 	return filepath.Join(RuntimeDir(), "acta.sock")
 }
 
-// ModelsDir returns ~/.local/share/acta/models.
+// ModelsDir returns ${XDG_DATA_HOME:-$HOME/.local/share}/acta/models.
 func ModelsDir() string {
 	if xdg := os.Getenv("XDG_DATA_HOME"); xdg != "" {
 		return filepath.Join(xdg, "acta", "models")
 	}
 	return filepath.Join(homeDir(), ".local", "share", "acta", "models")
+}
+
+// SpoolDir returns ${XDG_DATA_HOME:-$HOME/.local/share}/acta/spool for crash-safe active recordings.
+func SpoolDir() string {
+	if xdg := os.Getenv("XDG_DATA_HOME"); xdg != "" {
+		return filepath.Join(xdg, "acta", "spool")
+	}
+	return filepath.Join(homeDir(), ".local", "share", "acta", "spool")
 }
 
 // ExpandPath expands a leading "~/" into the user's home directory.
@@ -162,21 +173,24 @@ func defaultAllowedApps() []string {
 // using Cohere Transcribe 2 (2B) and local OpenAI-compatible LLM endpoints.
 func DefaultDesktopConfig() *Config {
 	return &Config{
-		Profile:       "desktop",
-		OutputDir:     defaultOutputDir(),
-		KeepAudio:     true,
-		SpeakerSelf:   "Me",
-		SpeakerRemote: "Participants",
+		Profile:          "desktop",
+		OutputDir:        defaultOutputDir(),
+		KeepAudio:        true,
+		ArchiveAudioMono: true,
+		SpeakerSelf:      "Me",
+		SpeakerRemote:    "Participants",
 
-		ASRBinary:       "crispasr",
-		ASRBackend:      "cohere_v2",
-		ASRModelPath:    filepath.Join(ModelsDir(), "cohere-transcribe-2-q6_k.gguf"),
-		ASRGpuBackend:   "vulkan",
-		ASRLanguage:     "en",
-		SummaryLanguage: "en",
-		ASRMode:         "clean",
-		ASRThreads:      8,
-		ASRVADEnabled:   true,
+		ASRBinary:           "crispasr",
+		ASRBackend:          "cohere_v2",
+		ASRModelPath:        filepath.Join(ModelsDir(), "cohere-transcribe-2-q6_k.gguf"),
+		ASRGpuBackend:       "vulkan",
+		ASRLanguage:         "en",
+		SummaryLanguage:     "en",
+		ASRMode:             "clean",
+		ASRThreads:          8,
+		ASRVADEnabled:       true,
+		ASRDiarize:          false,
+		ASRDiarizeModelPath: filepath.Join(ModelsDir(), "Nemotron-3-Diarization.q8_0.gguf"),
 
 		LLMEndpoints: []LLMEndpoint{
 			{
@@ -228,7 +242,7 @@ func DefaultLaptopConfig() *Config {
 }
 
 // ApplyLanguage configures language-sensitive defaults (ASR language, summary language, speaker labels).
-// Built-in presets: "en" (primary/default) and "es" (secondary).
+// Built-in presets: "en" (primary/default), "es" (secondary), and "auto" (automatic language detection).
 func (c *Config) ApplyLanguage(lang string) error {
 	switch strings.ToLower(strings.TrimSpace(lang)) {
 	case "", "en":
@@ -241,22 +255,45 @@ func (c *Config) ApplyLanguage(lang string) error {
 		c.SummaryLanguage = "es"
 		c.SpeakerSelf = "Yo"
 		c.SpeakerRemote = "Interlocutores"
+	case "auto":
+		c.ASRLanguage = "auto"
+		c.SummaryLanguage = "auto"
+		c.SpeakerSelf = "Me"
+		c.SpeakerRemote = "Participants"
 	default:
-		return fmt.Errorf("unsupported language %q (use 'en' or 'es')", lang)
+		return fmt.Errorf("unsupported language %q (use 'en', 'es', or 'auto')", lang)
 	}
 	return nil
 }
 
-// EffectiveSummaryLanguage returns the resolved language code for LLM summaries and generated Markdown.
-func (c *Config) EffectiveSummaryLanguage() string {
-	lang := strings.ToLower(strings.TrimSpace(c.SummaryLanguage))
+// NormalizeLanguageCode extracts a lowercase primary ISO-639-1 code (e.g. "es-MX" -> "es").
+func NormalizeLanguageCode(lang string) string {
+	s := strings.ToLower(strings.TrimSpace(lang))
+	if idx := strings.IndexAny(s, "-_"); idx > 0 {
+		s = s[:idx]
+	}
+	return s
+}
+
+// ResolveSummaryLanguage resolves the language code for LLM prompts, Markdown templates, and diarized labels.
+// When summary_language is "auto" (or empty), detectedLang takes precedence over asr_language, falling back to "en".
+func (c *Config) ResolveSummaryLanguage(detectedLang string) string {
+	lang := NormalizeLanguageCode(c.SummaryLanguage)
 	if lang != "" && lang != "auto" {
 		return lang
 	}
-	if asrLang := strings.ToLower(strings.TrimSpace(c.ASRLanguage)); asrLang != "" {
+	if det := NormalizeLanguageCode(detectedLang); det != "" && det != "auto" {
+		return det
+	}
+	if asrLang := NormalizeLanguageCode(c.ASRLanguage); asrLang != "" && asrLang != "auto" {
 		return asrLang
 	}
 	return "en"
+}
+
+// EffectiveSummaryLanguage returns the statically resolved language code for LLM summaries and generated Markdown.
+func (c *Config) EffectiveSummaryLanguage() string {
+	return c.ResolveSummaryLanguage("")
 }
 
 // Load reads config from disk, or returns DefaultDesktopConfig if it does not exist yet.
@@ -277,10 +314,15 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("failed to parse config %s: %w", path, err)
 	}
 	if cfg.SummaryLanguage == "" {
-		cfg.SummaryLanguage = cfg.EffectiveSummaryLanguage()
+		if strings.EqualFold(strings.TrimSpace(cfg.ASRLanguage), "auto") {
+			cfg.SummaryLanguage = "auto"
+		} else {
+			cfg.SummaryLanguage = cfg.EffectiveSummaryLanguage()
+		}
 	}
 	cfg.OutputDir = ExpandPath(cfg.OutputDir)
 	cfg.ASRModelPath = ExpandPath(cfg.ASRModelPath)
+	cfg.ASRDiarizeModelPath = ExpandPath(cfg.ASRDiarizeModelPath)
 	return cfg, nil
 }
 

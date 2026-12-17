@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,9 +42,10 @@ type Result struct {
 
 type crispJSON struct {
 	CrispASR struct {
-		Backend  string `json:"backend"`
-		Model    string `json:"model"`
-		Language string `json:"language"`
+		Backend          string `json:"backend"`
+		Model            string `json:"model"`
+		Language         string `json:"language"`
+		LanguageDetected string `json:"language_detected"`
 	} `json:"crispasr"`
 	Transcription []struct {
 		Timestamps struct {
@@ -54,12 +56,16 @@ type crispJSON struct {
 			From int `json:"from"`
 			To   int `json:"to"`
 		} `json:"offsets"`
-		Text string `json:"text"`
+		Speaker string `json:"speaker"`
+		Text    string `json:"text"`
 	} `json:"transcription"`
 }
 
+var inlineSpeakerRe = regexp.MustCompile(`(?i)^\s*[\(\[]\s*(speaker[\s_-]*\d+)\s*[\)\]]\s*:?\s*`)
+
 // Transcribe runs CrispASR (Cohere Transcribe 2 / Nano) on an audio/video file.
-// When stereoSplit is true, Left channel is attributed to SpeakerSelf and Right channel to SpeakerRemote.
+// When stereoSplit is true, Left channel is attributed to SpeakerSelf and Right channel to SpeakerRemote
+// (or diarized Speaker 1/2 / Hablante 1/2 when cfg.ASRDiarize is true).
 func Transcribe(ctx context.Context, cfg *config.Config, inputPath string, stereoSplit bool) (*Result, error) {
 	started := time.Now()
 	if _, err := os.Stat(inputPath); err != nil {
@@ -67,6 +73,11 @@ func Transcribe(ctx context.Context, cfg *config.Config, inputPath string, stere
 	}
 	if _, err := os.Stat(cfg.ASRModelPath); err != nil {
 		return nil, fmt.Errorf("ASR GGUF model not found at %s: %w", cfg.ASRModelPath, err)
+	}
+	if cfg.ASRDiarize && strings.TrimSpace(cfg.ASRDiarizeModelPath) != "" {
+		if _, err := os.Stat(cfg.ASRDiarizeModelPath); err != nil {
+			return nil, fmt.Errorf("ASR diarization GGUF model not found at %s: %w", cfg.ASRDiarizeModelPath, err)
+		}
 	}
 
 	tmpDir, err := os.MkdirTemp("", "acta-asr-*")
@@ -84,6 +95,8 @@ func Transcribe(ctx context.Context, cfg *config.Config, inputPath string, stere
 		Stereo:   stereoSplit,
 	}
 
+	summaryLang := config.NormalizeLanguageCode(cfg.SummaryLanguage)
+
 	if stereoSplit {
 		leftWav := filepath.Join(tmpDir, "left.wav")
 		rightWav := filepath.Join(tmpDir, "right.wav")
@@ -92,19 +105,30 @@ func Transcribe(ctx context.Context, cfg *config.Config, inputPath string, stere
 		}
 
 		var all []Segment
+		var leftSegs, rightSegs []Segment
+		var leftLang, rightLang string
+
 		if wavHasSignal(leftWav, -60.0) {
-			segs, err := runCrispSingle(ctx, cfg, leftWav, tmpDir, "left", cfg.SpeakerSelf)
+			segs, detLang, err := runCrispSingle(ctx, cfg, leftWav, tmpDir, "left", cfg.SpeakerSelf, false, summaryLang, "")
 			if err != nil {
 				return nil, fmt.Errorf("failed to transcribe left channel (%s): %w", cfg.SpeakerSelf, err)
 			}
+			leftSegs = segs
+			leftLang = detLang
 			all = append(all, segs...)
 		}
 		if wavHasSignal(rightWav, -60.0) {
-			segs, err := runCrispSingle(ctx, cfg, rightWav, tmpDir, "right", cfg.SpeakerRemote)
+			segs, detLang, err := runCrispSingle(ctx, cfg, rightWav, tmpDir, "right", cfg.SpeakerRemote, cfg.ASRDiarize, summaryLang, leftLang)
 			if err != nil {
 				return nil, fmt.Errorf("failed to transcribe right channel (%s): %w", cfg.SpeakerRemote, err)
 			}
+			rightSegs = segs
+			rightLang = detLang
 			all = append(all, segs...)
+		}
+
+		if det := chooseDetectedLanguage(leftLang, len(leftSegs), rightLang, len(rightSegs)); det != "" {
+			res.Language = det
 		}
 
 		sort.SliceStable(all, func(i, j int) bool {
@@ -119,9 +143,12 @@ func Transcribe(ctx context.Context, cfg *config.Config, inputPath string, stere
 		if err := extractMonoWAV(ctx, inputPath, monoWav); err != nil {
 			return nil, fmt.Errorf("failed to extract mono audio: %w", err)
 		}
-		segs, err := runCrispSingle(ctx, cfg, monoWav, tmpDir, "mono", "")
+		segs, detLang, err := runCrispSingle(ctx, cfg, monoWav, tmpDir, "mono", "", cfg.ASRDiarize, summaryLang, "")
 		if err != nil {
 			return nil, err
+		}
+		if detLang != "" {
+			res.Language = detLang
 		}
 		res.Segments = segs
 	}
@@ -130,22 +157,44 @@ func Transcribe(ctx context.Context, cfg *config.Config, inputPath string, stere
 	return res, nil
 }
 
-func runCrispSingle(ctx context.Context, cfg *config.Config, wavPath, tmpDir, tag, speaker string) ([]Segment, error) {
-	outBase := filepath.Join(tmpDir, "out_"+tag)
+func buildCrispArgs(cfg *config.Config, wavPath, outBase string, diarize bool) []string {
+	lang := strings.TrimSpace(cfg.ASRLanguage)
+	if lang == "" {
+		lang = "en"
+	}
 	args := []string{
 		"-m", cfg.ASRModelPath,
 		"--backend", cfg.ASRBackend,
-		"-l", cfg.ASRLanguage,
+		"-l", lang,
+	}
+	if strings.EqualFold(lang, "auto") {
+		args = append(args, "--lid-backend", "probe")
+	}
+	args = append(args,
 		"--transcript-mode", cfg.ASRMode,
 		"--gpu-backend", cfg.ASRGpuBackend,
 		"-t", strconv.Itoa(max(1, cfg.ASRThreads)),
 		"-oj",
 		"-of", outBase,
 		"-f", wavPath,
-	}
+	)
 	if cfg.ASRVADEnabled {
 		args = append(args, "--vad", "-vm", "auto", "-vmsd", "25")
 	}
+	if diarize {
+		// Session-scoped local diarization only: never pass persistent biometric flags (--speaker-db).
+		if modelPath := strings.TrimSpace(cfg.ASRDiarizeModelPath); modelPath != "" {
+			args = append(args, "--diarize", "--diarize-method", "sortformer", "--diarize-model", modelPath)
+		} else {
+			args = append(args, "--diarize-speakers")
+		}
+	}
+	return args
+}
+
+func runCrispSingle(ctx context.Context, cfg *config.Config, wavPath, tmpDir, tag, defaultSpeaker string, diarize bool, summaryLang, fallbackLang string) ([]Segment, string, error) {
+	outBase := filepath.Join(tmpDir, "out_"+tag)
+	args := buildCrispArgs(cfg, wavPath, outBase, diarize)
 
 	bin := cfg.ASRBinary
 	if bin == "" {
@@ -154,25 +203,57 @@ func runCrispSingle(ctx context.Context, cfg *config.Config, wavPath, tmpDir, ta
 	cmd := exec.CommandContext(ctx, bin, args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("crispasr failed (%w): %s", err, truncateTail(string(out), 600))
+		return nil, "", fmt.Errorf("crispasr failed (%w): %s", err, truncateTail(string(out), 600))
 	}
 
 	jsonPath := outBase + ".json"
 	raw, err := os.ReadFile(jsonPath)
 	if err != nil {
-		return nil, fmt.Errorf("expected output %s was not created: %w", jsonPath, err)
+		return nil, "", fmt.Errorf("expected output %s was not created: %w", jsonPath, err)
 	}
+	return parseCrispJSON(raw, defaultSpeaker, diarize, summaryLang, fallbackLang)
+}
+
+func parseCrispJSON(raw []byte, defaultSpeaker string, diarize bool, summaryLang, fallbackLang string) ([]Segment, string, error) {
 	var parsed crispJSON
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("failed to parse crispasr JSON output: %w", err)
+		return nil, "", fmt.Errorf("failed to parse crispasr JSON output: %w", err)
 	}
 
+	detectedLang := extractDetectedLanguage(parsed.CrispASR.LanguageDetected, parsed.CrispASR.Language)
+	effectiveLabelLang := resolveSpeakerLabelLanguage(summaryLang, detectedLang, fallbackLang)
+	speakerPrefix := "Speaker"
+	if effectiveLabelLang == "es" {
+		speakerPrefix = "Hablante"
+	}
+
+	clusterMap := make(map[string]int)
 	segs := make([]Segment, 0, len(parsed.Transcription))
 	for _, item := range parsed.Transcription {
 		txt := strings.TrimSpace(item.Text)
+		rawSpeaker := strings.TrimSpace(item.Speaker)
+		if diarize && rawSpeaker == "" {
+			if m := inlineSpeakerRe.FindStringSubmatchIndex(txt); m != nil {
+				rawSpeaker = txt[m[2]:m[3]]
+				txt = strings.TrimSpace(txt[m[1]:])
+			}
+		}
 		if txt == "" {
 			continue
 		}
+
+		speaker := defaultSpeaker
+		if diarize {
+			if clusterKey := normalizeSpeakerCluster(rawSpeaker); clusterKey != "" {
+				idx, ok := clusterMap[clusterKey]
+				if !ok {
+					idx = len(clusterMap) + 1
+					clusterMap[clusterKey] = idx
+				}
+				speaker = fmt.Sprintf("%s %d", speakerPrefix, idx)
+			}
+		}
+
 		segs = append(segs, Segment{
 			StartMS: item.Offsets.From,
 			EndMS:   item.Offsets.To,
@@ -180,7 +261,51 @@ func runCrispSingle(ctx context.Context, cfg *config.Config, wavPath, tmpDir, ta
 			Text:    txt,
 		})
 	}
-	return segs, nil
+	return segs, detectedLang, nil
+}
+
+func extractDetectedLanguage(detected, reported string) string {
+	for _, candidate := range []string{detected, reported} {
+		code := config.NormalizeLanguageCode(candidate)
+		if code != "" && code != "auto" {
+			return code
+		}
+	}
+	return ""
+}
+
+func resolveSpeakerLabelLanguage(summaryLang, detectedLang, fallbackLang string) string {
+	if s := config.NormalizeLanguageCode(summaryLang); s != "" && s != "auto" {
+		return s
+	}
+	if d := config.NormalizeLanguageCode(detectedLang); d != "" && d != "auto" {
+		return d
+	}
+	if f := config.NormalizeLanguageCode(fallbackLang); f != "" && f != "auto" {
+		return f
+	}
+	return "en"
+}
+
+func chooseDetectedLanguage(leftLang string, leftCount int, rightLang string, rightCount int) string {
+	if rightLang != "" && (rightCount >= leftCount || leftLang == "") {
+		return rightLang
+	}
+	return leftLang
+}
+
+func normalizeSpeakerCluster(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimRight(s, ":")
+	s = strings.TrimSpace(s)
+	for (strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")")) ||
+		(strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]")) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	if s == "" {
+		return ""
+	}
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
 }
 
 func extractMonoWAV(ctx context.Context, inputPath, outWav string) error {

@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Orlando Aguilar <orlando.aguilar@ouarit.com>
+
+package asr
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/ouarIT/acta/internal/config"
+)
+
+func TestBuildCrispArgsAutoLanguageAndDiarization(t *testing.T) {
+	cfg := config.DefaultLaptopConfig()
+	cfg.ASRLanguage = "auto"
+	cfg.ASRDiarize = true
+	cfg.ASRDiarizeModelPath = "/models/Nemotron-3-Diarization.q8_0.gguf"
+
+	args := buildCrispArgs(cfg, "/tmp/in.wav", "/tmp/out", true)
+
+	assertContainsPair(t, args, "-l", "auto")
+	assertContainsPair(t, args, "--lid-backend", "probe")
+	assertContainsFlag(t, args, "--diarize")
+	assertContainsPair(t, args, "--diarize-method", "sortformer")
+	assertContainsPair(t, args, "--diarize-model", cfg.ASRDiarizeModelPath)
+	assertNotContains(t, args, "--speaker-db")
+	assertNotContains(t, args, "--enroll-speaker")
+
+	// When diarize model path is empty, fall back to anonymous session-scoped --diarize-speakers.
+	cfg.ASRDiarizeModelPath = ""
+	argsFallback := buildCrispArgs(cfg, "/tmp/in.wav", "/tmp/out", true)
+	assertContainsFlag(t, argsFallback, "--diarize-speakers")
+	assertNotContains(t, argsFallback, "--diarize-method")
+	assertNotContains(t, argsFallback, "--speaker-db")
+
+	// Left channel (diarize=false) must never pass diarization flags even when cfg.ASRDiarize=true.
+	argsLeft := buildCrispArgs(cfg, "/tmp/left.wav", "/tmp/out_left", false)
+	assertNotContains(t, argsLeft, "--diarize")
+	assertNotContains(t, argsLeft, "--diarize-speakers")
+	assertNotContains(t, argsLeft, "--diarize-method")
+}
+
+func TestParseCrispJSONDiarizationAndAutoLang(t *testing.T) {
+	raw := []byte(`{
+		"crispasr": {
+			"backend": "cohere_v2",
+			"model": "cohere-transcribe-2-nano-q8_0.gguf",
+			"language": "es",
+			"language_detected": "es"
+		},
+		"transcription": [
+			{"offsets": {"from": 1000, "to": 3000}, "speaker": "(speaker 2) ", "text": "Hola equipo"},
+			{"offsets": {"from": 3500, "to": 6000}, "speaker": "(speaker 0) ", "text": "Buenos días"},
+			{"offsets": {"from": 6500, "to": 9000}, "speaker": "(speaker 2) ", "text": "Revisemos el plan"},
+			{"offsets": {"from": 9500, "to": 11000}, "speaker": "", "text": "Sin etiqueta"}
+		]
+	}`)
+
+	// Spanish via summary_language="auto" + detected "es"
+	segsES, detLang, err := parseCrispJSON(raw, "Interlocutores", true, "auto", "")
+	if err != nil {
+		t.Fatalf("parseCrispJSON failed: %v", err)
+	}
+	if detLang != "es" {
+		t.Fatalf("detectedLang = %q, want 'es'", detLang)
+	}
+	wantSpeakersES := []string{"Hablante 1", "Hablante 2", "Hablante 1", "Interlocutores"}
+	if len(segsES) != len(wantSpeakersES) {
+		t.Fatalf("got %d segments, want %d", len(segsES), len(wantSpeakersES))
+	}
+	for i, want := range wantSpeakersES {
+		if segsES[i].Speaker != want {
+			t.Errorf("segment %d speaker = %q, want %q", i, segsES[i].Speaker, want)
+		}
+	}
+
+	// English explicit summary_language="en"
+	segsEN, _, err := parseCrispJSON(raw, "Participants", true, "en", "")
+	if err != nil {
+		t.Fatalf("parseCrispJSON EN failed: %v", err)
+	}
+	wantSpeakersEN := []string{"Speaker 1", "Speaker 2", "Speaker 1", "Participants"}
+	for i, want := range wantSpeakersEN {
+		if segsEN[i].Speaker != want {
+			t.Errorf("EN segment %d speaker = %q, want %q", i, segsEN[i].Speaker, want)
+		}
+	}
+
+	// Mono mode (defaultSpeaker="") leaves unlabeled segments with empty speaker
+	segsMono, _, err := parseCrispJSON(raw, "", true, "en", "")
+	if err != nil {
+		t.Fatalf("parseCrispJSON mono failed: %v", err)
+	}
+	if segsMono[3].Speaker != "" {
+		t.Errorf("mono unlabeled segment speaker = %q, want empty", segsMono[3].Speaker)
+	}
+}
+
+func TestParseCrispJSONInlineSpeakerPrefixAndReportedLanguage(t *testing.T) {
+	raw := []byte(`{
+		"crispasr": {
+			"backend": "cohere_v2",
+			"model": "model.gguf",
+			"language": "en"
+		},
+		"transcription": [
+			{"offsets": {"from": 0, "to": 2000}, "text": "(Speaker 0) First utterance"},
+			{"offsets": {"from": 2000, "to": 4000}, "text": "[speaker 1] Second utterance"}
+		]
+	}`)
+
+	segs, detLang, err := parseCrispJSON(raw, "", true, "auto", "")
+	if err != nil {
+		t.Fatalf("parseCrispJSON failed: %v", err)
+	}
+	if detLang != "en" {
+		t.Fatalf("detectedLang = %q, want 'en'", detLang)
+	}
+	if len(segs) != 2 {
+		t.Fatalf("got %d segments, want 2", len(segs))
+	}
+	if segs[0].Speaker != "Speaker 1" || segs[0].Text != "First utterance" {
+		t.Errorf("seg[0] = %+v", segs[0])
+	}
+	if segs[1].Speaker != "Speaker 2" || segs[1].Text != "Second utterance" {
+		t.Errorf("seg[1] = %+v", segs[1])
+	}
+}
+
+func TestTranscribeStereoLeftSelfRightDiarized(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not available")
+	}
+	dir := t.TempDir()
+	audioPath := filepath.Join(dir, "stereo.wav")
+	// Generate a 1-second stereo WAV with audible sine wave on both L and R channels.
+	cmd := exec.Command("ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+		"-f", "lavfi", "-i", "sine=frequency=880:duration=1",
+		"-filter_complex", "[0:a][1:a]join=inputs=2:channel_layout=stereo[st]",
+		"-map", "[st]", "-ar", "16000", "-c:a", "pcm_s16le", audioPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg fixture generation failed: %v: %s", err, string(out))
+	}
+
+	fakeModel := filepath.Join(dir, "asr.gguf")
+	fakeDiar := filepath.Join(dir, "diar.gguf")
+	if err := os.WriteFile(fakeModel, []byte("gguf"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fakeDiar, []byte("gguf"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mock crispasr script that records args and emits different JSON for left vs right channel.
+	fakeBin := filepath.Join(dir, "mock-crispasr")
+	script := `#!/usr/bin/env bash
+set -euo pipefail
+OUTBASE=""
+HAS_DIAR=0
+HAS_PROBE=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -of) OUTBASE="$2"; shift 2 ;;
+    --diarize-method) HAS_DIAR=1; shift 2 ;;
+    --lid-backend) [[ "$2" == "probe" ]] && HAS_PROBE=1; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [[ "$HAS_PROBE" -ne 1 ]]; then
+  echo "missing --lid-backend probe" >&2
+  exit 2
+fi
+if [[ "$OUTBASE" == *out_left ]]; then
+  if [[ "$HAS_DIAR" -ne 0 ]]; then
+    echo "left channel must not be diarized" >&2
+    exit 3
+  fi
+  cat > "${OUTBASE}.json" <<'JSON'
+{"crispasr":{"backend":"cohere_v2","model":"asr.gguf","language":"en"},"transcription":[{"offsets":{"from":500,"to":1500},"text":"Hello from mic"}]}
+JSON
+else
+  if [[ "$HAS_DIAR" -ne 1 ]]; then
+    echo "right channel must be diarized" >&2
+    exit 4
+  fi
+  cat > "${OUTBASE}.json" <<'JSON'
+{"crispasr":{"backend":"cohere_v2","model":"asr.gguf","language":"en"},"transcription":[{"offsets":{"from":2000,"to":3000},"speaker":"(speaker 0) ","text":"Hi from guest A"},{"offsets":{"from":3500,"to":4500},"speaker":"(speaker 1) ","text":"Hi from guest B"}]}
+JSON
+fi
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultLaptopConfig()
+	cfg.ASRBinary = fakeBin
+	cfg.ASRModelPath = fakeModel
+	cfg.ASRDiarize = true
+	cfg.ASRDiarizeModelPath = fakeDiar
+	cfg.ASRLanguage = "auto"
+	cfg.SummaryLanguage = "auto"
+
+	res, err := Transcribe(context.Background(), cfg, audioPath, true)
+	if err != nil {
+		t.Fatalf("Transcribe failed: %v", err)
+	}
+	if res.Language != "en" {
+		t.Fatalf("res.Language = %q, want 'en'", res.Language)
+	}
+	if len(res.Segments) != 3 {
+		t.Fatalf("got %d segments, want 3: %+v", len(res.Segments), res.Segments)
+	}
+	if res.Segments[0].Speaker != "Me" || res.Segments[1].Speaker != "Speaker 1" || res.Segments[2].Speaker != "Speaker 2" {
+		t.Fatalf("unexpected stereo diarized speakers: %+v", res.Segments)
+	}
+}
+
+func assertContainsFlag(t *testing.T, args []string, flag string) {
+	t.Helper()
+	if !slices.Contains(args, flag) {
+		t.Errorf("expected flag %q in %v", flag, args)
+	}
+}
+
+func assertContainsPair(t *testing.T, args []string, k, v string) {
+	t.Helper()
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == k && args[i+1] == v {
+			return
+		}
+	}
+	t.Errorf("expected %q %q in %v", k, v, args)
+}
+
+func assertNotContains(t *testing.T, args []string, forbidden string) {
+	t.Helper()
+	for _, a := range args {
+		if a == forbidden || strings.HasPrefix(a, forbidden+"=") {
+			t.Errorf("unexpected forbidden flag %q in %v", forbidden, args)
+		}
+	}
+}

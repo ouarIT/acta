@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -81,8 +82,8 @@ Usage:
   acta <command> [options]
 
 Commands:
-  init [--profile desktop|laptop] [--lang en|es] [--force]   Create ~/.config/acta/config.json
-  doctor                                                     Verify PipeWire, CrispASR, GGUF model, and local LLM
+  init [--profile desktop|laptop] [--lang en|es|auto] [--diarize] [--force]   Create ~/.config/acta/config.json
+  doctor                                                                      Verify PipeWire, CrispASR, GGUF models, and local LLM
   daemon                                                     Run the automatic daemon (typically via systemd --user)
   status                                                     Show daemon state, dBFS signal levels, and queue
   pause [duration]                                           Pause automatic recording (e.g. 'acta pause 30m')
@@ -96,7 +97,11 @@ Commands:
 func cmdInit(args []string) error {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
 	profile := fs.String("profile", "desktop", "Configuration profile: desktop or laptop")
-	lang := fs.String("lang", "en", "Default language for ASR and meeting minutes: en or es")
+	lang := fs.String("lang", "en", "Default language for ASR and meeting minutes: en, es, or auto")
+	diarize := fs.Bool("diarize", false, "Enable optional local speaker diarization (no persistent biometrics)")
+	archiveMono := fs.Bool("archive-mono", true, "Mix archived recording to centered mono after stereo transcription")
+	extraApps := fs.String("extra-apps", "", "Comma-separated additional apps to include in allowed_apps (e.g. discord)")
+	gpuBackend := fs.String("gpu-backend", "", "Override ASR GPU backend (vulkan, cpu, or auto)")
 	force := fs.Bool("force", false, "Overwrite existing configuration file")
 	_ = fs.Parse(args)
 
@@ -120,13 +125,36 @@ func cmdInit(args []string) error {
 	if err := cfg.ApplyLanguage(*lang); err != nil {
 		return err
 	}
+	cfg.ASRDiarize = *diarize
+	cfg.ArchiveAudioMono = *archiveMono
+	if gb := strings.ToLower(strings.TrimSpace(*gpuBackend)); gb != "" {
+		cfg.ASRGpuBackend = gb
+	}
+	if strings.TrimSpace(*extraApps) != "" {
+		existing := make(map[string]struct{}, len(cfg.AllowedApps))
+		for _, a := range cfg.AllowedApps {
+			existing[strings.ToLower(a)] = struct{}{}
+		}
+		for _, part := range strings.Split(*extraApps, ",") {
+			app := strings.ToLower(strings.TrimSpace(part))
+			if app == "" {
+				continue
+			}
+			if _, ok := existing[app]; !ok {
+				cfg.AllowedApps = append(cfg.AllowedApps, app)
+				existing[app] = struct{}{}
+			}
+		}
+	}
 
 	if err := config.Save(cfg, path); err != nil {
 		return err
 	}
-	fmt.Printf("Configuration created (%s, lang=%s): %s\n", cfg.Profile, cfg.SummaryLanguage, path)
-	fmt.Printf("  ASR Model : %s\n", cfg.ASRModelPath)
-	fmt.Printf("  Output    : %s\n", cfg.OutputDir)
+	fmt.Printf("Configuration created (%s, lang=%s/%s): %s\n", cfg.Profile, cfg.ASRLanguage, cfg.SummaryLanguage, path)
+	fmt.Printf("  ASR Model    : %s\n", cfg.ASRModelPath)
+	fmt.Printf("  Diarization  : %v\n", cfg.ASRDiarize)
+	fmt.Printf("  Archive mono : %v\n", cfg.ArchiveAudioMono)
+	fmt.Printf("  Output       : %s\n", cfg.OutputDir)
 	return nil
 }
 
@@ -136,8 +164,9 @@ func cmdDoctor(args []string) error {
 		return err
 	}
 
-	fmt.Printf("=== acta doctor (profile: %s, lang: %s/%s) ===\n", cfg.Profile, cfg.ASRLanguage, cfg.EffectiveSummaryLanguage())
+	fmt.Printf("=== acta doctor (profile: %s, lang: %s/%s) ===\n", cfg.Profile, cfg.ASRLanguage, cfg.SummaryLanguage)
 	fmt.Printf("Config     : %s\n", config.ConfigPath())
+	fmt.Printf("Spool dir  : %s\n", config.SpoolDir())
 	fmt.Printf("Output dir : %s\n\n", cfg.OutputDir)
 
 	fmt.Println("[1] System tools")
@@ -153,13 +182,28 @@ func cmdDoctor(args []string) error {
 		}
 	}
 
-	fmt.Println("\n[2] ASR model (Cohere Transcribe 2 GGUF)")
+	fmt.Println("\n[2] ASR & diarization models (GGUF)")
 	if info, err := os.Stat(cfg.ASRModelPath); err != nil {
 		fmt.Printf("  [FAIL] %s (not found)\n", cfg.ASRModelPath)
 		allOK = false
 	} else {
 		fmt.Printf("  [OK]   %s (%.1f MB, backend=%s, gpu=%s)\n",
 			cfg.ASRModelPath, float64(info.Size())/1e6, cfg.ASRBackend, cfg.ASRGpuBackend)
+	}
+	if cfg.ASRDiarize {
+		if strings.TrimSpace(cfg.ASRDiarizeModelPath) != "" {
+			if info, err := os.Stat(cfg.ASRDiarizeModelPath); err != nil {
+				fmt.Printf("  [FAIL] Diarization: %s (not found; required when asr_diarize=true)\n", cfg.ASRDiarizeModelPath)
+				allOK = false
+			} else {
+				fmt.Printf("  [OK]   Diarization: %s (%.1f MB, method=sortformer)\n",
+					cfg.ASRDiarizeModelPath, float64(info.Size())/1e6)
+			}
+		} else {
+			fmt.Println("  [OK]   Diarization: session-scoped clustering (--diarize-speakers, no biometric DB)")
+		}
+	} else {
+		fmt.Println("  [INFO] Diarization: disabled (set asr_diarize=true in config.json to enable)")
 	}
 
 	fmt.Println("\n[3] Current PipeWire audio")
