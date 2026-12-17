@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Note (`0.x` pre-1.0):** While `acta` is on `0.x` versions, CLI flags, output filenames, and `~/.config/acta/config.json` fields may change between minor releases without a stability guarantee.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-16
 
 ### Added
 - Optional local speaker diarization (`asr_diarize` and `asr_diarize_model_path` in `config.json`, validated by `acta doctor`):
@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - English CLI messages, logs, desktop notifications, installer output, and documentation (`README.md`, `AGENTS.md`, `CHANGELOG.md`), with Spanish documentation in `README.es.md`.
   - Configurable `summary_language` (`en` default, `es` secondary, or `auto`) and `--lang en|es` flag in `acta init` and `deploy/install.sh` to select English (`transcript.md`, `minutes.md`) or Spanish (`transcripcion.md`, `acuerdos.md`) output templates and LLM prompts.
 - Recording consent & responsible-use notice in `README.md` and `README.es.md`, plus explicit `acta pause` reminder in default recording-start notifications.
-- Documentation for the Go 1.24+ build requirement used by `deploy/install.sh`, `systemctl --user` status/restart and `journalctl --user -u acta.service` log commands, and a testing guide separating the hermetic unit suite from the live external-contract suite (`go test -tags=integration ./...`).
+- Documentation for the Go 1.24+ build requirement used by `deploy/install.sh` (including the Fedora `sudo dnf install golang` command and missing-Go hints), `systemctl --user` status/restart and `journalctl --user -u acta.service` log commands, and a testing guide separating the hermetic unit suite from the live external-contract suite (`go test -tags=integration ./...`).
 - SHA-256 checksum verification and immutable revision pinning for all downloads in `deploy/install.sh` (`CrispASR` release archive and Hugging Face GGUF commits).
 - Hardened installer checks in `deploy/install.sh`: refuses execution as `root`/`sudo`, enforces Linux `x86_64`, validates that all target and temporary paths stay strictly inside `$HOME`, enforces HTTPS/TLS 1.2+ on redirects, verifies `crispasr` shared-library readiness (`libvulkan.so.1`), and performs atomic binary/model installation.
 - Service hardening in `deploy/acta.service` (`NoNewPrivileges=yes`, `UMask=0077`).
@@ -43,6 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `deploy/install.sh` now builds with `-buildvcs=false` for read-only/cross-UID checkouts, restarts `acta.service` on re-install, and degrades gracefully with manual activation instructions when no `systemd --user` session bus is active (e.g., containers or headless SSH).
 
 ### Fixed
+- Sessions with no detectable speech on either channel now create a session folder with an explanatory `README.md`/transcript note and archived audio (when `keep_audio` is enabled) instead of failing with "transcript is empty" and leaving no folder.
+- Failed daemon jobs now move their audio into `${XDG_DATA_HOME:-$HOME/.local/share}/acta/spool/failed/` (with a notification path) so `RecoverOrphans` does not requeue the same unprocessable recording on every daemon startup; context-cancelled jobs are left in the spool for the next start.
+- Bounded WAV signal detection memory by streaming PCM in 64 KiB chunks instead of reading entire channel WAV files into memory, avoiding parent-process RSS spikes on long recordings.
 - Fixed stereo post-processing aborting and losing the whole session when one channel contains no speech and CrispASR `--vad` exits 0 without writing JSON (e.g. a muted microphone): no-speech channels are now skipped while the other channel's transcript is preserved.
 - Fixed misleading `[pipeline] minutes ready` log and "Meeting minutes ready" notification when no local LLM summary was generated; completion now accurately reports "transcript ready (minutes pending)" until an LLM produces minutes.
 - Added a per-user `flock` single-instance lock for `acta daemon` so a second instance exits with a clear error instead of unlinking the live UNIX socket and double-recording calls.
@@ -71,5 +74,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `desktop` and `laptop` configuration profiles stored under XDG directories (`~/.config/acta/config.json`).
 - User-level `systemd` unit (`deploy/acta.service`) and automated installer (`deploy/install.sh`).
 
-[Unreleased]: https://github.com/ouarIT/acta/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/ouarIT/acta/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/ouarIT/acta/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/ouarIT/acta/releases/tag/v0.1.0

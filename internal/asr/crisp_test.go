@@ -5,6 +5,7 @@ package asr
 
 import (
 	"context"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -302,6 +303,62 @@ JSON
 	}
 	if len(res.Segments) != 0 {
 		t.Fatalf("expected 0 segments for mono no-speech, got %+v", res.Segments)
+	}
+}
+
+func writeTestWAV(t *testing.T, path string, samples []int16) {
+	t.Helper()
+	dataSize := len(samples) * 2
+	buf := make([]byte, 44+dataSize)
+	copy(buf[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(36+dataSize))
+	copy(buf[8:12], "WAVE")
+	copy(buf[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(buf[16:20], 16)
+	binary.LittleEndian.PutUint16(buf[20:22], 1)
+	binary.LittleEndian.PutUint16(buf[22:24], 1)
+	binary.LittleEndian.PutUint32(buf[24:28], 16000)
+	binary.LittleEndian.PutUint32(buf[28:32], 32000)
+	binary.LittleEndian.PutUint16(buf[32:34], 2)
+	binary.LittleEndian.PutUint16(buf[34:36], 16)
+	copy(buf[36:40], "data")
+	binary.LittleEndian.PutUint32(buf[40:44], uint32(dataSize))
+	for i, sample := range samples {
+		binary.LittleEndian.PutUint16(buf[44+i*2:46+i*2], uint16(sample))
+	}
+	if err := os.WriteFile(path, buf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWavHasSignalStreaming(t *testing.T) {
+	dir := t.TempDir()
+	const threshold = -60.0
+
+	loud := make([]int16, 200000)
+	loud[100000] = 1000
+	loudPath := filepath.Join(dir, "loud.wav")
+	writeTestWAV(t, loudPath, loud)
+	if !wavHasSignal(loudPath, threshold) {
+		t.Fatal("expected loud sample above -60 dBFS to be detected")
+	}
+
+	quiet := make([]int16, 200000)
+	for i := range quiet {
+		quiet[i] = 10
+	}
+	quietPath := filepath.Join(dir, "quiet.wav")
+	writeTestWAV(t, quietPath, quiet)
+	if wavHasSignal(quietPath, threshold) {
+		t.Fatal("expected all samples below -60 dBFS to report no signal")
+	}
+
+	shortPath := filepath.Join(dir, "short.wav")
+	if err := os.WriteFile(shortPath, []byte("RIFFshort"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if wavHasSignal(shortPath, threshold) {
+		t.Fatal("expected invalid/too-short WAV to report no signal")
 	}
 }
 

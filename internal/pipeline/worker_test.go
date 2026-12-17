@@ -233,6 +233,137 @@ func TestReportCompletion_LogDoesNotClaimMinutesWithoutLLM(t *testing.T) {
 	if !strings.Contains(logLLM, "minutes ready") || strings.Contains(logLLM, "transcript ready") {
 		t.Fatalf("log with generated minutes unexpected: %q", logLLM)
 	}
+
+	buf.Reset()
+	w.reportCompletion(processResult{folder: "/tmp/session-no-speech", noSpeech: true})
+	logNoSpeech := buf.String()
+	if strings.Contains(logNoSpeech, "minutes ready") || !strings.Contains(logNoSpeech, "no detectable speech") {
+		t.Fatalf("log for no-speech session unexpected: %q", logNoSpeech)
+	}
+}
+
+func TestProcessNowNoSpeechCreatesFolderWithoutMinutes(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not available")
+	}
+	dir := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "data"))
+	fakeModel := filepath.Join(dir, "asr.gguf")
+	if err := os.WriteFile(fakeModel, []byte("gguf"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := filepath.Join(dir, "mock-crispasr")
+	if err := os.WriteFile(fakeBin, []byte("#!/usr/bin/env bash\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(dir, "silent.opus")
+	generateStereoOpus(t, src)
+
+	cfg := config.DefaultLaptopConfig()
+	cfg.OutputDir = filepath.Join(dir, "out")
+	cfg.ASRBinary = fakeBin
+	cfg.ASRModelPath = fakeModel
+	cfg.ASRLanguage = "en"
+	cfg.SummaryLanguage = "en"
+	cfg.ASRVADEnabled = true
+	cfg.KeepAudio = true
+	cfg.ArchiveAudioMono = true
+	cfg.LLMEndpoints = nil
+
+	w := NewWorker(cfg, notify.New(false))
+	outDir, err := w.ProcessNow(context.Background(), Job{
+		AudioPath:   src,
+		AppName:     "firefox",
+		StartedAt:   time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC),
+		StereoSplit: true,
+		DeleteSrc:   true,
+	})
+	if err != nil {
+		t.Fatalf("ProcessNow no-speech should save a session folder, got error: %v", err)
+	}
+	transcript, err := os.ReadFile(filepath.Join(outDir, "transcript.md"))
+	if err != nil {
+		t.Fatalf("missing transcript placeholder for no-speech session: %v", err)
+	}
+	if !strings.Contains(string(transcript), "No detectable speech") {
+		t.Fatalf("unexpected no-speech transcript:\n%s", transcript)
+	}
+	readme, err := os.ReadFile(filepath.Join(outDir, "README.md"))
+	if err != nil {
+		t.Fatalf("missing README.md for no-speech session: %v", err)
+	}
+	if !strings.Contains(string(readme), "Speech detected:") || !strings.Contains(string(readme), "Skipped") {
+		t.Fatalf("README missing no-speech explanation:\n%s", readme)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "minutes.md")); !os.IsNotExist(err) {
+		t.Fatalf("minutes.md must not be created for no-speech session")
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "audio", "recording.opus")); err != nil {
+		t.Fatalf("audio must be archived for no-speech session: %v", err)
+	}
+}
+
+func TestQuarantineFailedAudioMovesOutOfSpool(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	spool := config.SpoolDir()
+	if err := os.MkdirAll(spool, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(spool, "session-fail-1.opus")
+	payload := []byte("failed-audio-payload")
+	if err := os.WriteFile(src, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dst, err := quarantineFailedAudio(src)
+	if err != nil {
+		t.Fatalf("quarantineFailedAudio failed: %v", err)
+	}
+	if _, err := os.Stat(src); !os.IsNotExist(err) {
+		t.Fatalf("failed audio must be moved out of active spool, original still exists")
+	}
+	data, err := os.ReadFile(dst)
+	if err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("quarantined audio not preserved at %s: err=%v data=%q", dst, err, data)
+	}
+	if filepath.Dir(dst) != filepath.Join(spool, "failed") {
+		t.Fatalf("quarantined audio not placed in spool/failed: %s", dst)
+	}
+}
+
+func TestWorkerStartQuarantinesFailedJobAndStopsRetrying(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	spool := config.SpoolDir()
+	if err := os.MkdirAll(spool, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(spool, "session-fail-2.opus")
+	if err := os.WriteFile(src, bytes.Repeat([]byte("A"), 1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultLaptopConfig()
+	cfg.OutputDir = filepath.Join(t.TempDir(), "out")
+	cfg.ASRModelPath = filepath.Join(t.TempDir(), "missing.gguf") // forces processing failure
+	w := NewWorker(cfg, notify.New(false))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w.Start(ctx)
+	w.Enqueue(Job{AudioPath: src, AppName: "firefox", StartedAt: time.Now(), StereoSplit: true, DeleteSrc: true})
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		inProgress, pending := w.QueueStatus()
+		if inProgress == "" && pending == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(src); !os.IsNotExist(err) {
+		t.Fatalf("failed job audio still in active spool (would be retried each startup): err=%v", err)
+	}
+	quarantined := filepath.Join(spool, "failed", filepath.Base(src))
+	if _, err := os.Stat(quarantined); err != nil {
+		t.Fatalf("failed job audio not preserved in quarantine %s: %v", quarantined, err)
+	}
 }
 
 func generateStereoOpus(t *testing.T, outPath string) {

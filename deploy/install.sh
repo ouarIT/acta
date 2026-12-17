@@ -246,6 +246,7 @@ assert_inside_home "TMP_PARENT" "$TMP_PARENT"
 
 if ! command -v go >/dev/null 2>&1 && [[ ! -x "$BIN_DIR/acta" ]]; then
   echo "Error: 'go' was not found in PATH and no existing binary was found at $BIN_DIR/acta." >&2
+  echo "       Install Go 1.24+ (for example on Fedora: sudo dnf install golang) or place an existing acta binary at $BIN_DIR/acta." >&2
   exit 1
 fi
 
@@ -366,6 +367,9 @@ check_runtime_tools() {
       MISSING_TOOLS+=("$t")
     fi
   done
+  if ! command -v go >/dev/null 2>&1; then
+    MISSING_TOOLS+=("go")
+  fi
   if [[ "$CRISPASR_NEEDS_VULKAN" -eq 1 && "$HAS_LIBVULKAN" -eq 0 ]]; then
     MISSING_TOOLS+=("libvulkan.so.1")
   fi
@@ -374,29 +378,33 @@ check_runtime_tools() {
 print_missing_tools_hint() {
   [[ "${#MISSING_TOOLS[@]}" -gt 0 ]] || return 0
   echo ""
-  echo "  Missing runtime system tools: ${MISSING_TOOLS[*]}"
+  echo "  Missing runtime/build system tools: ${MISSING_TOOLS[*]}"
   local -a pkgs=()
   local item
   for item in "${MISSING_TOOLS[@]}"; do
     case "$PKG_MANAGER:$item" in
+      pacman:go)             pkgs+=("go") ;;
       pacman:pw-dump)        pkgs+=("pipewire") ;;
       pacman:pactl)          pkgs+=("libpulse" "pipewire-pulse") ;;
       pacman:ffmpeg|pacman:ffprobe) pkgs+=("ffmpeg") ;;
       pacman:notify-send)    pkgs+=("libnotify") ;;
       pacman:libvulkan.so.1) pkgs+=("vulkan-icd-loader") ;;
 
+      dnf:go)                pkgs+=("golang") ;;
       dnf:pw-dump)           pkgs+=("pipewire-utils") ;;
       dnf:pactl)             pkgs+=("pulseaudio-utils" "pipewire-pulseaudio") ;;
       dnf:ffmpeg|dnf:ffprobe) pkgs+=("ffmpeg-free") ;;
       dnf:notify-send)       pkgs+=("libnotify") ;;
       dnf:libvulkan.so.1)    pkgs+=("vulkan-loader") ;;
 
+      apt:go)                pkgs+=("golang-go") ;;
       apt:pw-dump)           pkgs+=("pipewire-bin") ;;
       apt:pactl)             pkgs+=("pulseaudio-utils" "pipewire-pulse") ;;
       apt:ffmpeg|apt:ffprobe) pkgs+=("ffmpeg") ;;
       apt:notify-send)       pkgs+=("libnotify-bin") ;;
       apt:libvulkan.so.1)    pkgs+=("libvulkan1") ;;
 
+      zypper:go)             pkgs+=("go") ;;
       zypper:pw-dump)        pkgs+=("pipewire-tools") ;;
       zypper:pactl)          pkgs+=("pulseaudio-utils" "pipewire-pulseaudio") ;;
       zypper:ffmpeg|zypper:ffprobe) pkgs+=("ffmpeg") ;;
@@ -480,7 +488,7 @@ run_wizard() {
   fi
 
   if [[ "${#MISSING_TOOLS[@]}" -eq 0 ]]; then
-    echo "  Runtime deps : all OK (pw-dump, pactl, ffmpeg, ffprobe, notify-send)"
+    echo "  Runtime/build deps : all OK (go, pw-dump, pactl, ffmpeg, ffprobe, notify-send)"
   else
     print_missing_tools_hint
   fi
@@ -632,7 +640,7 @@ if [[ "$AUTO_MODE" -eq 1 ]]; then
   PROFILE="${PROFILE:-laptop}"
   LANG_CODE="${LANG_CODE:-en}"
   if [[ "${#MISSING_TOOLS[@]}" -gt 0 ]]; then
-    echo "Notice: some runtime tools are missing on this system (${MISSING_TOOLS[*]})."
+    echo "Notice: some runtime/build tools are missing on this system (${MISSING_TOOLS[*]})."
     print_missing_tools_hint
   fi
 else

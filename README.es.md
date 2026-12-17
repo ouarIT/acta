@@ -34,7 +34,7 @@
 
 - **PipeWire** (`pw-dump`, `pipewire-pulse` / `pactl`, opcionalmente `wpctl`)
 - **FFmpeg** (`ffmpeg` y `ffprobe` con soporte `libopus` y `pulse`)
-- **Go 1.24+** (requisito de compilación: `deploy/install.sh` compila `acta` si `go` está disponible; si no, reutiliza un binario existente en `~/.local/bin/acta`)
+- **Go 1.24+** (requisito de compilación: `deploy/install.sh` compila `acta` si `go` está disponible; si no, reutiliza un binario existente en `~/.local/bin/acta`; en Fedora instálalo con `sudo dnf install golang`)
 - **Notificaciones de escritorio** (`notify-send`, recomendado; activado por defecto para avisar al iniciar cualquier grabación automática)
 - **Motor ASR local:** [CrispASR](https://github.com/CrispStrobe/CrispASR) (librería de sistema `libvulkan.so.1` / `vulkan-loader`) + pesos GGUF de [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) o [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
 - **LLM local (opcional, beta — para minutas automáticas):** [Ollama](https://ollama.com/), [vLLM](https://github.com/vllm-project/vllm) o cualquier servidor local `/v1/chat/completions`. Si no hay LLM activo al colgar, `acta` guarda la transcripción íntegra en Markdown (lista para usarla en el chat/LLM que prefieras o resumirla después con `acta summarize`).
@@ -45,7 +45,7 @@
 
 ### Wizard interactivo e instalador automático (`Linux x86_64 / aarch64`, sin permisos root)
 
-`deploy/install.sh` instala exclusivamente dentro de `$HOME`, fija versiones y revisiones exactas, verifica checksums SHA-256 en todas las descargas (sin `curl | sh` ni `sudo`), y funciona tanto en distros con `systemd` como sin `systemd` (Void, Gentoo OpenRC, Artix, etc.). Compilar el binario `acta` con el instalador requiere **Go 1.24+** en `PATH` (si no hay `go`, reutiliza un binario existente en `~/.local/bin/acta`):
+`deploy/install.sh` instala exclusivamente dentro de `$HOME`, fija versiones y revisiones exactas, verifica checksums SHA-256 en todas las descargas (sin `curl | sh` ni `sudo`), y funciona tanto en distros con `systemd` como sin `systemd` (Void, Gentoo OpenRC, Artix, etc.). Compilar el binario `acta` con el instalador requiere **Go 1.24+** en `PATH` (en Fedora: `sudo dnf install golang`; si no hay `go`, reutiliza un binario existente en `~/.local/bin/acta`):
 
 ```bash
 chmod +x deploy/install.sh

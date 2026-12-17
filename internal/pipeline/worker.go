@@ -62,7 +62,16 @@ func (w *Worker) Start(ctx context.Context) {
 				res, err := w.processNow(ctx, job)
 				if err != nil {
 					log.Printf("[pipeline] failed to process %s: %v", job.AudioPath, err)
-					w.notifier.Warn("pipeline-err", "Failed to process meeting", err.Error(), 0)
+					body := err.Error()
+					if job.DeleteSrc && ctx.Err() == nil {
+						if dst, qerr := quarantineFailedAudio(job.AudioPath); qerr != nil {
+							log.Printf("[pipeline] warning: could not quarantine failed audio %s: %v", job.AudioPath, qerr)
+						} else {
+							log.Printf("[pipeline] failed audio preserved at %s (will not be auto-retried)", dst)
+							body += " (audio preserved at " + dst + ")"
+						}
+					}
+					w.notifier.Warn("pipeline-err", "Failed to process meeting", body, 0)
 				} else {
 					w.reportCompletion(res)
 				}
@@ -124,6 +133,7 @@ func resolveDocNames(lang string) docNames {
 type processResult struct {
 	folder           string
 	minutesGenerated bool
+	noSpeech         bool
 }
 
 func (w *Worker) reportCompletion(res processResult) {
@@ -132,8 +142,36 @@ func (w *Worker) reportCompletion(res processResult) {
 		w.notifier.Done("Meeting minutes ready", "Saved to "+res.folder)
 		return
 	}
+	if res.noSpeech {
+		log.Printf("[pipeline] session saved in %s (no detectable speech; minutes skipped)", res.folder)
+		w.notifier.Done("Session saved (no speech detected)", "Saved to "+res.folder)
+		return
+	}
 	log.Printf("[pipeline] transcript ready in %s (minutes pending: no local LLM responded)", res.folder)
 	w.notifier.Done("Transcript ready", "Saved to "+res.folder)
+}
+
+// quarantineFailedAudio moves an unprocessable daemon/job recording into spool/failed
+// so RecoverOrphans does not retry it forever on every daemon startup.
+func quarantineFailedAudio(audioPath string) (string, error) {
+	if strings.TrimSpace(audioPath) == "" {
+		return "", fmt.Errorf("empty audio path")
+	}
+	if _, err := os.Stat(audioPath); err != nil {
+		return "", err
+	}
+	failedDir := filepath.Join(config.SpoolDir(), "failed")
+	if err := os.MkdirAll(failedDir, 0o700); err != nil {
+		return "", err
+	}
+	dst := filepath.Join(failedDir, filepath.Base(audioPath))
+	if _, err := os.Stat(dst); err == nil {
+		dst = filepath.Join(failedDir, fmt.Sprintf("failed-%d-%s", time.Now().UnixNano(), filepath.Base(audioPath)))
+	}
+	if err := moveFile(audioPath, dst); err != nil {
+		return "", err
+	}
+	return dst, nil
 }
 
 // ProcessNow runs ASR -> LLM -> Markdown folder generation synchronously.
@@ -151,18 +189,23 @@ func (w *Worker) processNow(ctx context.Context, job Job) (processResult, error)
 	if err != nil {
 		return processResult{}, err
 	}
-	transcriptBody := asrRes.RenderMarkdown()
-	if strings.TrimSpace(transcriptBody) == "" {
-		return processResult{}, fmt.Errorf("transcript is empty (no detectable speech)")
-	}
-
 	resolvedLang := w.cfg.ResolveSummaryLanguage(asrRes.Language)
-	log.Printf("[pipeline] transcript ready (%d segments in %s, lang=%s). Attempting local LLM minutes summary...",
-		len(asrRes.Segments), asrRes.Elapsed.Round(time.Millisecond), resolvedLang)
+	transcriptBody := asrRes.RenderMarkdown()
+	noSpeech := asrRes.NoSpeech || strings.TrimSpace(transcriptBody) == ""
+	asrRes.NoSpeech = noSpeech
 
-	sum, llmErr := llm.SummarizeWithLanguage(ctx, w.cfg, transcriptBody, resolvedLang)
-	if llmErr != nil {
-		log.Printf("[pipeline] warning: local LLM unavailable (%v). Full transcript will still be saved.", llmErr)
+	var sum *llm.Summary
+	var llmErr error
+	if noSpeech {
+		log.Printf("[pipeline] no detectable speech in %s; saving session folder without minutes", job.AudioPath)
+		transcriptBody = noSpeechTranscriptNote(resolvedLang)
+	} else {
+		log.Printf("[pipeline] transcript ready (%d segments in %s, lang=%s). Attempting local LLM minutes summary...",
+			len(asrRes.Segments), asrRes.Elapsed.Round(time.Millisecond), resolvedLang)
+		sum, llmErr = llm.SummarizeWithLanguage(ctx, w.cfg, transcriptBody, resolvedLang)
+		if llmErr != nil {
+			log.Printf("[pipeline] warning: local LLM unavailable (%v). Full transcript will still be saved.", llmErr)
+		}
 	}
 
 	names := resolveDocNames(resolvedLang)
@@ -221,7 +264,14 @@ func (w *Worker) processNow(ctx context.Context, job Job) (processResult, error)
 		}
 	}
 
-	return processResult{folder: outDir, minutesGenerated: sum != nil}, nil
+	return processResult{folder: outDir, minutesGenerated: sum != nil, noSpeech: noSpeech}, nil
+}
+
+func noSpeechTranscriptNote(lang string) string {
+	if strings.EqualFold(strings.TrimSpace(lang), "es") {
+		return "_(No se detectó voz en ningún canal de esta grabación.)_\n"
+	}
+	return "_(No detectable speech was found on either channel of this recording.)_\n"
 }
 
 // SummarizeFolder re-runs local LLM summarization on an already-transcribed folder.
@@ -338,17 +388,26 @@ func renderReadmeFile(job Job, res *asr.Result, sum *llm.Summary, llmErr error, 
 			fmt.Fprintf(&b, "- **Duración:** %s\n", res.Duration.Round(time.Second))
 		}
 		fmt.Fprintf(&b, "- **Perfil:** `%s` | **ASR:** `%s`\n", cfg.Profile, res.Model)
+		if res.NoSpeech {
+			fmt.Fprintf(&b, "- **Voz detectada:** Ninguna (sin voz en ningún canal)\n")
+		}
 		if sum != nil && sum.ModelUsed != "" {
 			fmt.Fprintf(&b, "- **LLM local:** `%s` (`%s`)\n", sum.ModelUsed, sum.EndpointUsed)
 		} else if llmErr != nil {
 			fmt.Fprintf(&b, "- **LLM local:** Pendiente (ejecuta `acta summarize <carpeta>` cuando tu servidor LLM esté activo)\n")
+		} else if res.NoSpeech {
+			fmt.Fprintf(&b, "- **LLM local:** Omitido (no se detectó voz)\n")
 		}
 
 		b.WriteString("\n## Archivos\n")
 		if sum != nil {
 			fmt.Fprintf(&b, "- `%s` — Acciones, temas tratados, acuerdos y pendientes.\n", names.minutes)
 		}
-		fmt.Fprintf(&b, "- `%s` — Transcripción completa con marcas de tiempo.\n", names.transcript)
+		if res.NoSpeech {
+			fmt.Fprintf(&b, "- `%s` — Transcripción vacía (no se detectó voz en la grabación).\n", names.transcript)
+		} else {
+			fmt.Fprintf(&b, "- `%s` — Transcripción completa con marcas de tiempo.\n", names.transcript)
+		}
 
 		if sum != nil && sum.ExecutiveSummary != "" {
 			b.WriteString("\n## Resumen ejecutivo\n\n")
@@ -374,17 +433,26 @@ func renderReadmeFile(job Job, res *asr.Result, sum *llm.Summary, llmErr error, 
 		fmt.Fprintf(&b, "- **Duration:** %s\n", res.Duration.Round(time.Second))
 	}
 	fmt.Fprintf(&b, "- **Profile:** `%s` | **ASR:** `%s`\n", cfg.Profile, res.Model)
+	if res.NoSpeech {
+		fmt.Fprintf(&b, "- **Speech detected:** None (no speech on either channel)\n")
+	}
 	if sum != nil && sum.ModelUsed != "" {
 		fmt.Fprintf(&b, "- **Local LLM:** `%s` (`%s`)\n", sum.ModelUsed, sum.EndpointUsed)
 	} else if llmErr != nil {
 		fmt.Fprintf(&b, "- **Local LLM:** Pending (run `acta summarize <folder>` once your LLM server is running)\n")
+	} else if res.NoSpeech {
+		fmt.Fprintf(&b, "- **Local LLM:** Skipped (no speech detected)\n")
 	}
 
 	b.WriteString("\n## Files\n")
 	if sum != nil {
 		fmt.Fprintf(&b, "- `%s` — Action items, topics discussed, agreements, and open questions.\n", names.minutes)
 	}
-	fmt.Fprintf(&b, "- `%s` — Full timestamped transcript.\n", names.transcript)
+	if res.NoSpeech {
+		fmt.Fprintf(&b, "- `%s` — Empty transcript (no detectable speech in this recording).\n", names.transcript)
+	} else {
+		fmt.Fprintf(&b, "- `%s` — Full timestamped transcript.\n", names.transcript)
+	}
 
 	if sum != nil && sum.ExecutiveSummary != "" {
 		b.WriteString("\n## Executive Summary\n\n")

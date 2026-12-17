@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"os"
@@ -39,6 +40,7 @@ type Result struct {
 	Duration time.Duration
 	Elapsed  time.Duration
 	Stereo   bool
+	NoSpeech bool
 	Segments []Segment
 }
 
@@ -166,6 +168,7 @@ func Transcribe(ctx context.Context, cfg *config.Config, inputPath string, stere
 	}
 
 	res.Elapsed = time.Since(started)
+	res.NoSpeech = len(res.Segments) == 0
 	return res, nil
 }
 
@@ -348,23 +351,57 @@ func splitStereoToMonoWAVs(ctx context.Context, inputPath, leftWav, rightWav str
 }
 
 func wavHasSignal(wavPath string, thresholdDBFS float64) bool {
-	data, err := os.ReadFile(wavPath)
-	if err != nil || len(data) <= 44 {
+	f, err := os.Open(wavPath)
+	if err != nil {
 		return false
 	}
-	pcm := data[44:]
-	var maxAbs float64
-	for i := 0; i+1 < len(pcm); i += 2 {
-		v := math.Abs(float64(int16(binary.LittleEndian.Uint16(pcm[i : i+2]))))
-		if v > maxAbs {
-			maxAbs = v
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() <= 44 {
+		return false
+	}
+	if _, err := f.Seek(44, io.SeekStart); err != nil {
+		return false
+	}
+
+	thresholdAmp := 32768.0 * math.Pow(10, thresholdDBFS/20.0)
+	aboveThreshold := func(sample int16) bool {
+		amp := math.Abs(float64(sample))
+		return amp > 1 && amp >= thresholdAmp
+	}
+
+	buf := make([]byte, 64*1024)
+	var carry byte
+	hasCarry := false
+	for {
+		n, rerr := f.Read(buf)
+		if n > 0 {
+			data := buf[:n]
+			if hasCarry {
+				sample := int16(uint16(carry) | uint16(data[0])<<8)
+				if aboveThreshold(sample) {
+					return true
+				}
+				data = data[1:]
+				hasCarry = false
+			}
+			limit := len(data) &^ 1
+			for i := 0; i < limit; i += 2 {
+				sample := int16(binary.LittleEndian.Uint16(data[i : i+2]))
+				if aboveThreshold(sample) {
+					return true
+				}
+			}
+			if limit < len(data) {
+				carry = data[limit]
+				hasCarry = true
+			}
+		}
+		if rerr != nil {
+			break
 		}
 	}
-	if maxAbs <= 1 {
-		return false
-	}
-	peakDB := 20.0 * math.Log10(maxAbs/32768.0)
-	return peakDB >= thresholdDBFS
+	return false
 }
 
 func probeDuration(ctx context.Context, inputPath string) time.Duration {
