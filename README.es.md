@@ -16,15 +16,17 @@
 ## Características principales
 
 - **Detección 100% automática en PipeWire:** observa eventos del grafo de audio (`pw-dump -m`) y comienza a grabar cuando una aplicación permitida activa micrófono + audio (ignorando reproducción pasiva de música o video).
-- **Solo audio con separación de canales:** graba en `.opus` estéreo compacto (**Izquierdo** = tu micrófono, **Derecho** = audio remoto de la llamada), obteniendo atribución clara entre tus intervenciones y las de tus interlocutores sin capturar pantalla ni requerir diarización pesada.
-- **Resiliencia ante cortes y falsos positivos:**
+- **Solo audio con separación de canales y diarización local opcional:** graba en `.opus` estéreo compacto (**Izquierdo** = tu micrófono, **Derecho** = audio remoto de la llamada) para atribución clara y telemetría por canal. Opcionalmente (`asr_diarize: true`), separa a los participantes remotos con etiquetas anónimas por sesión (`Yo / Hablante 1 / Hablante 2` o `Me / Speaker 1 / Speaker 2`) usando Sortformer GGUF nativo o `--diarize-speakers` — sin biometría persistente ni bases de huellas de voz.
+- **Archivo de audio cómodo para audífonos:** mantiene la captura y transcripción interna en estéreo L/R, y al archivar mezcla `audio/grabacion.opus` a mono centrado (`archive_audio_mono: true` por defecto) para escucharlo de forma natural en ambos oídos.
+- **Resiliencia ante cortes, apagones y falsos positivos:**
   - *Debounce* de inicio (`5s`) para filtrar comprobaciones breves de permisos.
   - Ventana de gracia de reconexión (`45s`) para mantener una sola sesión si recargas la pestaña.
   - Descarte automático de sesiones cortas (`<60s`).
   - Re-enlace automático al cambiar de audífonos Bluetooth o USB en medio de una llamada.
+  - Spool persistente resistente a apagones (`~/.local/share/acta/spool`) con recuperación automática de segmentos huérfanos al iniciar el demonio.
 - **Monitor de señal en tiempo real:** calcula niveles RMS/dBFS por canal y emite alertas de escritorio ante micrófono muteado/cero digital, ausencia inicial de audio remoto, asimetría prolongada o inactividad total (auto-cierre).
-- **Procesamiento post-sesión en cola secuencial:** durante la llamada apenas consume ~15 MB de RAM; al finalizar transcribe offline con **Cohere Transcribe 2 / Nano** (mediante `CrispASR`) para generar `transcript.md` (o `transcripcion.md` con `--lang es`) completo y con marcas de tiempo. Opcionalmente (**beta**), si tienes un servidor LLM local compatible con OpenAI (**Ollama**, **vLLM** o `llama-server`), también genera `README.md` y `minutes.md` (`acuerdos.md`).
-- **Soporte bilingüe (inglés principal, español secundario):** predeterminado en inglés, con perfil integrado en español (`--lang es`) para ASR, etiquetas de hablantes, prompts de resumen y archivos Markdown.
+- **Procesamiento post-sesión en cola secuencial:** durante la llamada apenas consume ~15 MB de RAM; al finalizar transcribe offline con **Cohere Transcribe 2 / Nano** (mediante `CrispASR`) para generar `transcript.md` (o `transcripcion.md` con `--lang es`) completo y con marcas de tiempo. Opcionalmente (**beta**), si tienes un servidor LLM local compatible con OpenAI (**Ollama**, **vLLM** o `llama-server`), genera `README.md` y `minutes.md` (`acuerdos.md`) — usando resumen por bloques (*map-reduce*) en llamadas largas para no omitir contenido intermedio. Si ningún LLM responde, la carpeta queda limpia sin archivos de actas vacíos y puedes ejecutar `acta summarize <carpeta>` después.
+- **Soporte bilingüe y detección automática de idioma:** predeterminado en inglés, con perfil en español (`--lang es`) y detección automática por sesión (`--lang auto` / `asr_language: "auto"` + `summary_language: "auto"`).
 
 ---
 
@@ -40,21 +42,20 @@
 
 ## Instalación rápida
 
-### Script automatizado (`Linux x86_64`, sin permisos root)
+### Wizard interactivo e instalador automático (`Linux x86_64 / aarch64`, sin permisos root)
 
-`deploy/install.sh` instala exclusivamente dentro de `$HOME`, fija versiones y revisiones exactas y verifica checksums SHA-256 en todas las descargas (sin `curl | sh` ni `sudo`):
+`deploy/install.sh` instala exclusivamente dentro de `$HOME`, fija versiones y revisiones exactas, verifica checksums SHA-256 en todas las descargas (sin `curl | sh` ni `sudo`), y funciona tanto en distros con `systemd` como sin `systemd` (Void, Gentoo OpenRC, Artix, etc.):
 
 ```bash
 chmod +x deploy/install.sh
 
-# Perfil ligero para laptops en español (Cohere Transcribe 2 Nano 450M + Ollama local)
-./deploy/install.sh --profile laptop --lang es
+# Wizard interactivo en bash puro (detecta hardware, distro/paquetes, RAM, GPU Vulkan e idioma)
+./deploy/install.sh
 
-# Perfil para equipos con GPU discreta en español (Cohere Transcribe 2 2B + Vulkan)
-./deploy/install.sh --profile desktop --lang es
-
-# Por defecto (sin --lang) configura inglés (--lang en)
-./deploy/install.sh --profile laptop
+# Instalación no interactiva (--auto también se activa automáticamente si stdin no es TTY)
+./deploy/install.sh --auto --profile laptop --lang es
+./deploy/install.sh --auto --profile desktop --lang es --diarize
+./deploy/install.sh --auto --profile laptop --lang auto --extra-apps discord
 ```
 
 ### Compilación manual (Go 1.24+)
@@ -80,7 +81,7 @@ systemctl --user enable --now acta.service
 
 | Comando | Descripción |
 |---|---|
-| `acta init [--profile desktop\|laptop] [--lang en\|es] [--force]` | Crea `~/.config/acta/config.json`. |
+| `acta init [--profile desktop\|laptop] [--lang en\|es\|auto] [--diarize] [--force]` | Crea `~/.config/acta/config.json` (también acepta `--archive-mono=false`, `--extra-apps`, `--gpu-backend`). |
 | `acta doctor` | Valida PipeWire, FFmpeg, CrispASR, modelo GGUF y endpoints LLM. |
 | `acta daemon` | Inicia el demonio automático (gestionado por `systemd --user`). |
 | `acta status` | Muestra estado actual, niveles dBFS de Mic/Remoto y cola de trabajo. |
@@ -97,12 +98,13 @@ systemctl --user enable --now acta.service
 
 La configuración reside fuera del repositorio en `~/.config/acta/config.json`. Ahí puedes ajustar:
 
-- `asr_language` y `summary_language`: códigos de idioma ISO-639-1 (`"en"` por defecto; `"es"` activa transcripción, prompts y actas en español).
+- `asr_language` y `summary_language`: códigos de idioma ISO-639-1 (`"en"` por defecto, `"es"` español) o `"auto"` para detección automática de idioma por sesión mediante CrispASR (`probe`).
+- `asr_diarize` y `asr_diarize_model_path`: activa la diarización local opcional de hablantes (`false` por defecto). Usa NVIDIA Nemotron-3-Diarization (Sortformer GGUF) cuando `asr_diarize_model_path` está definido, o `--diarize-speakers` anónimo por sesión si está vacío — nunca biometría persistente.
 - `speaker_self` y `speaker_remote`: etiquetas de hablantes para canales Izquierdo/Derecho (`"Yo"` / `"Interlocutores"` con `--lang es`).
 - `notifications_enabled`: `true` por defecto — muestra notificaciones de escritorio al iniciar/finalizar una grabación automática o ante pérdida de señal.
-- `keep_audio`: `true` conserva el `.opus` comprimido en `audio/`; `false` lo elimina tras guardar los Markdown.
-- `output_dir`: directorio destino (por defecto `$XDG_DOCUMENTS_DIR/acta`).
-- `llm_endpoints`: lista ordenada de servidores OpenAI-compatibles (locales o en tu propia red LAN privada).
+- `keep_audio` y `archive_audio_mono`: `keep_audio: true` conserva el `.opus` en `audio/`; `archive_audio_mono: true` (por defecto) mezcla el audio archivado a mono centrado tras transcribir en estéreo L/R (`false` conserva el estéreo L/R original).
+- `output_dir`: directorio destino (por defecto `$XDG_DOCUMENTS_DIR/acta`). Las grabaciones activas se escriben en el spool persistente `${XDG_DATA_HOME:-~/.local/share}/acta/spool`.
+- `llm_endpoints` y `llm_max_chars`: lista ordenada de servidores OpenAI-compatibles (locales o en LAN privada); si la transcripción supera `llm_max_chars`, se resume por bloques (*map-reduce*).
 
 ---
 
@@ -133,6 +135,7 @@ Este repositorio no redistribuye binarios ni pesos de modelos de terceros; el in
 | **CrispASR** | MIT | [CrispStrobe/CrispASR](https://github.com/CrispStrobe/CrispASR) |
 | **Cohere Transcribe 2 / Nano** (modelos base) | Apache-2.0 | [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) / [cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) |
 | **Cohere Transcribe 2 / Nano GGUF** (pesos cuantizados) | Apache-2.0 | [cstr/cohere-transcribe-2.0-GGUF](https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF) / [cohere-transcribe-2.0-nano-GGUF](https://huggingface.co/cstr/cohere-transcribe-2.0-nano-GGUF) |
+| **NVIDIA Nemotron-3-Diarization GGUF** (diarización Sortformer opcional) | OpenMDW-1.1 | [nvidia/Nemotron-3-Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization) |
 | **PipeWire** y **FFmpeg** | MIT / LGPL / GPL (invocados como subprocesos del sistema) | Paquetes del sistema Linux |
 
 Copyright (C) 2026 Orlando Aguilar — `orlando.aguilar@ouarit.com`

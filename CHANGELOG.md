@@ -10,6 +10,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Optional local speaker diarization (`asr_diarize` and `asr_diarize_model_path` in `config.json`, validated by `acta doctor`):
+  - Uses CrispASR native GGUF Sortformer (`--diarize-method sortformer` with SHA-256 pinned NVIDIA Nemotron-3-Diarization weights) or session-scoped anonymous `--diarize-speakers` fallback — never persistent biometrics or `--speaker-db`.
+  - In stereo mode, keeps Left channel as `speaker_self` (`Me` / `Yo`) and maps Right-channel clusters to `Speaker 1`, `Speaker 2`, ... (or `Hablante 1`, `Hablante 2`, ... when resolved language is Spanish); also applies to mono `acta import` runs.
+- Interactive pure-bash setup wizard and `--auto` non-interactive mode in `deploy/install.sh`:
+  - Detects architecture (`x86_64` / `aarch64`), RAM, Vulkan GPU readiness, locale, and Linux distro (`/etc/os-release`), displaying exact copy-paste package commands (`pacman`, `dnf`, `apt`, `zypper`) for missing runtime tools without running `sudo`.
+  - Adds Linux `aarch64` support (`crispasr-linux-arm64.tar.gz` pinned by SHA-256), optional Sortformer model download (`--diarize`), custom `allowed_apps` (`--extra-apps`), mono archive selection (`--no-archive-mono`), and graceful non-systemd Linux compatibility (`--no-systemd` or missing `systemctl`).
+- Optional automatic language detection (`asr_language: "auto"` passing `-l auto --lid-backend probe` to `crispasr`), reading detected language from CrispASR JSON to drive LLM prompts, Markdown templates, and diarized speaker labels when `summary_language: "auto"`.
+- Centered mono audio archiving (`archive_audio_mono`, default `true`): retains internal stereo L/R capture and transcription while downmixing archived `audio/recording.opus` (`grabacion.opus`) to centered mono for comfortable headphone playback (with automatic stereo fallback on conversion error).
+- Crash-safe persistent recording spool (`${XDG_DATA_HOME:-$HOME/.local/share}/acta/spool`) with automatic orphan segment/session recovery and notifications on `acta daemon` startup.
+- Chunked map-reduce LLM summarization in `internal/llm` for long transcripts exceeding `llm_max_chars`, extracting per-chunk items with overlap and synthesizing a deduplicated final `Summary` instead of omitting middle content.
+- Additional unit test suites for ASR diarization/LID parsing, LLM map-reduce chunking, mono audio archiving, clean no-LLM folders, and persistent spool recovery.
 - Bilingual English-first / Spanish-secondary support:
   - English CLI messages, logs, desktop notifications, installer output, and documentation (`README.md`, `AGENTS.md`, `CHANGELOG.md`), with Spanish documentation in `README.es.md`.
   - Configurable `summary_language` (`en` default, `es` secondary, or `auto`) and `--lang en|es` flag in `acta init` and `deploy/install.sh` to select English (`transcript.md`, `minutes.md`) or Spanish (`transcripcion.md`, `acuerdos.md`) output templates and LLM prompts.
@@ -20,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Expanded `.gitignore` for additional audio/video formats, `.env`, logs, `/dist/`, and local AI agent folders.
 
 ### Changed
+- Session folders no longer create an empty placeholder `minutes.md` / `acuerdos.md` when no local LLM server responds; only `transcript.md` (`transcripcion.md`) and `README.md` are written until an LLM generates real minutes (or `acta summarize <folder>` is executed).
+- Active recording segments and pre-processing `.opus` files now live under `${XDG_DATA_HOME:-$HOME/.local/share}/acta/spool` instead of `/tmp` so sudden power loss or reboots do not discard captured audio.
+- `acta init` now accepts `--lang auto`, `--diarize`, `--archive-mono`, `--extra-apps`, and `--gpu-backend` flags.
 - Default configuration language changed to English (`asr_language: "en"`, `summary_language: "en"`, `speaker_self: "Me"`, `speaker_remote: "Participants"`), while preserving automatic fallback to `asr_language` when loading legacy config files without `summary_language`.
 - LLM JSON schema keys standardized to English (`slug`, `title`, `executive_summary`, `action_items`, `topics_discussed`, `agreements`, `open_questions`, `participants`) across both English and Spanish prompts.
 - `acta summarize <folder>` now accepts either `transcript.md` or `transcripcion.md` in existing session folders.
