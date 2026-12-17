@@ -6,6 +6,9 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3%2B-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 
+> [!NOTE]
+> **Estado beta (0.x):** Este es software pre-1.0; los flags del CLI, los nombres de archivos de salida y los campos de `~/.config/acta/config.json` pueden cambiar entre versiones menores.
+
 **`acta`** es un binario único y ligero escrito en Go (sin dependencias externas) para Linux con **PipeWire** que convierte llamadas de videoconferencia (navegador, Teams, Google Meet, Zoom, Slack) en transcripciones y actas de acuerdos en Markdown **100% locales y privadas**, sin bots invasivos y sin enviar audio ni texto a la nube.
 
 > [!IMPORTANT]
@@ -15,7 +18,7 @@
 
 ## Características principales
 
-- **Detección 100% automática en PipeWire:** observa eventos del grafo de audio (`pw-dump -m`) y comienza a grabar cuando una aplicación permitida activa micrófono + audio (ignorando reproducción pasiva de música o video).
+- **Detección 100% automática en PipeWire:** observa eventos del grafo de audio (`pw-dump -m`) y comienza a grabar cuando una aplicación permitida activa micrófono + audio (ignorando reproducción pasiva de música o video — consulta [Limitaciones conocidas](#limitaciones-conocidas) para la salvedad del micrófono abierto).
 - **Solo audio con separación de canales y diarización local opcional:** graba en `.opus` estéreo compacto (**Izquierdo** = tu micrófono, **Derecho** = audio remoto de la llamada) para atribución clara y telemetría por canal. Opcionalmente (`asr_diarize: true`), separa a los participantes remotos con etiquetas anónimas por sesión (`Yo / Hablante 1 / Hablante 2` o `Me / Speaker 1 / Speaker 2`) usando Sortformer GGUF nativo o `--diarize-speakers` — sin biometría persistente ni bases de huellas de voz.
 - **Archivo de audio cómodo para audífonos:** mantiene la captura y transcripción interna en estéreo L/R, y al archivar mezcla `audio/grabacion.opus` a mono centrado (`archive_audio_mono: true` por defecto) para escucharlo de forma natural en ambos oídos.
 - **Resiliencia ante cortes, apagones y falsos positivos:**
@@ -25,12 +28,21 @@
   - Re-enlace automático al cambiar de audífonos Bluetooth o USB en medio de una llamada.
   - Spool persistente resistente a apagones (`~/.local/share/acta/spool`) con recuperación automática de segmentos huérfanos al iniciar el demonio.
 - **Monitor de señal en tiempo real:** calcula niveles RMS/dBFS por canal y emite alertas de escritorio ante micrófono muteado/cero digital, ausencia inicial de audio remoto, asimetría prolongada o inactividad total (auto-cierre).
-- **Procesamiento post-sesión en cola secuencial:** durante la llamada apenas consume ~15 MB de RAM; al finalizar transcribe offline con **Cohere Transcribe 2 / Nano** (mediante `CrispASR`) para generar `transcript.md` (o `transcripcion.md` con `--lang es`) completo y con marcas de tiempo. Opcionalmente (**beta**), si tienes un servidor LLM local compatible con OpenAI (**Ollama**, **vLLM** o `llama-server`), genera `README.md` y `minutes.md` (`acuerdos.md`) — usando resumen por bloques (*map-reduce*) en llamadas largas para no omitir contenido intermedio. Si ningún LLM responde, la carpeta queda limpia sin archivos de actas vacíos y puedes ejecutar `acta summarize <carpeta>` después.
+- **Procesamiento post-sesión en cola secuencial:** bajo consumo mientras graba (medido en ~60–80 MB RSS para `acta` + `ffmpeg` en pruebas reales con PipeWire); al finalizar transcribe offline con **Cohere Transcribe 2 / Nano** (mediante `CrispASR`; el modelo se carga en un proceso separado, medido en ~590 MB RSS para Nano y ~1.7 GB para q6) para generar `transcript.md` (o `transcripcion.md` con `--lang es`) completo y con marcas de tiempo. Opcionalmente (**beta**), si tienes un servidor LLM local compatible con OpenAI (**Ollama**, **vLLM** o `llama-server`), genera `README.md` y `minutes.md` (`acuerdos.md`) — usando resumen por bloques (*map-reduce*) en llamadas largas para no omitir contenido intermedio. Si ningún LLM responde, la carpeta queda limpia sin archivos de actas vacíos y puedes ejecutar `acta summarize <carpeta>` después.
 - **Soporte bilingüe y detección automática de idioma:** predeterminado en inglés, con perfil en español (`--lang es`) y detección automática por sesión (`--lang auto` / `asr_language: "auto"` + `summary_language: "auto"`).
 
 ---
 
 ## Requisitos del sistema (Linux)
+
+### Entornos probados
+
+- **Fedora Linux 45** (KDE Plasma, `x86_64`, PipeWire, systemd)
+- **CachyOS** (KDE Plasma, `x86_64`, PipeWire, systemd)
+
+**Experimental / sin probar:** Linux `aarch64` y sistemas sin `systemd` (Void, Gentoo OpenRC, Artix, etc.). Otros entornos de escritorio y configuraciones de audio aún no se han validado; los reportes son bienvenidos.
+
+### Dependencias
 
 - **PipeWire** (`pw-dump`, `pipewire-pulse` / `pactl`, opcionalmente `wpctl`)
 - **FFmpeg** (`ffmpeg` y `ffprobe` con soporte `libopus` y `pulse`)
@@ -43,9 +55,9 @@
 
 ## Instalación rápida
 
-### Wizard interactivo e instalador automático (`Linux x86_64 / aarch64`, sin permisos root)
+### Wizard interactivo e instalador automático (`Linux x86_64` probado; `aarch64` experimental, sin permisos root)
 
-`deploy/install.sh` instala exclusivamente dentro de `$HOME`, fija versiones y revisiones exactas, verifica checksums SHA-256 en todas las descargas (sin `curl | sh` ni `sudo`), y funciona tanto en distros con `systemd` como sin `systemd` (Void, Gentoo OpenRC, Artix, etc.). Compilar el binario `acta` con el instalador requiere **Go 1.24+** en `PATH` (en Fedora: `sudo dnf install golang`; si no hay `go`, reutiliza un binario existente en `~/.local/bin/acta`):
+`deploy/install.sh` instala exclusivamente dentro de `$HOME`, fija versiones y revisiones exactas, verifica checksums SHA-256 en todas las descargas (sin `curl | sh` ni `sudo`), y está orientado a Linux `x86_64` con PipeWire y `systemd --user`. Linux `aarch64` y distros sin `systemd` (Void, Gentoo OpenRC, Artix, etc.) son **experimentales y no han sido probadas**. Compilar el binario `acta` con el instalador requiere **Go 1.24+** en `PATH` (en Fedora: `sudo dnf install golang`; si no hay `go`, reutiliza un binario existente en `~/.local/bin/acta`):
 
 ```bash
 chmod +x deploy/install.sh
@@ -120,6 +132,23 @@ Prueba PipeWire real (`pw-dump`, `pw-dump -m`, `pactl`, `paplay`, `parec`), FFmp
 
 - **Un navegador con un stream de micrófono abierto puede detectarse como llamada.** La detección exige una entrada y una salida de audio activas de la misma app incluida en `allowed_apps`. Si un navegador mantiene un stream de micrófono abierto (por ejemplo, una pestaña con permiso de micrófono que quedó activa) mientras reproduce un video, no se distingue de una llamada WebRTC y se inicia una grabación. Solución temporal: cierra la pestaña que usa el micrófono, ejecuta `acta pause` o quita la app de `allowed_apps`. Corrección prevista: exigir actividad de audio real en el stream de entrada antes de grabar.
 
+---
+
+## Cómo reportar errores
+
+Abre un issue en [github.com/ouarIT/acta/issues](https://github.com/ouarIT/acta/issues).
+
+Para ayudar a diagnosticar, incluye:
+
+- La salida de `acta doctor`.
+- Logs recientes del demonio: `journalctl --user -u acta.service -n 200 --no-pager`.
+- `acta version`, tu distribución de Linux y entorno de escritorio, y versiones de PipeWire, FFmpeg y CrispASR.
+- Pasos claros para reproducirlo (qué app estaba en `allowed_apps`, si el audio estaba muteado, etc.).
+
+**No adjuntes grabaciones de audio, transcripciones, nombres de participantes ni otros datos personales sensibles.** Borra nombres de usuario y rutas personales de `acta doctor` y de los logs antes de publicarlos.
+
+---
+
 ## Configuración personal
 
 La configuración reside fuera del repositorio en `~/.config/acta/config.json`. Ahí puedes ajustar:
@@ -164,4 +193,6 @@ Este repositorio no redistribuye binarios ni pesos de modelos de terceros; el in
 | **NVIDIA Nemotron-3-Diarization GGUF** (diarización Sortformer opcional) | OpenMDW-1.1 | [nvidia/Nemotron-3-Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization) |
 | **PipeWire** y **FFmpeg** | MIT / LGPL / GPL (invocados como subprocesos del sistema) | Paquetes del sistema Linux |
 
-Copyright (C) 2026 Orlando Aguilar — `orlando.aguilar@ouarit.com`
+Metadatos de licencia verificados en las tarjetas de modelo de Hugging Face (Cohere Transcribe 2 / Nano y repositorios GGUF de `cstr`: Apache-2.0; NVIDIA Nemotron-3-Diarization: OpenMDW-1.1) y en el archivo LICENSE del repositorio de CrispASR (MIT) el 2026-12-16.
+
+Copyright (C) 2026 Orlando Aguilar

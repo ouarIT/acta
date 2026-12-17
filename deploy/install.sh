@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 Orlando Aguilar <orlando.aguilar@ouarit.com>
+# Copyright (C) 2026 Orlando Aguilar
 
 set -euo pipefail
 

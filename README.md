@@ -6,6 +6,9 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3%2B-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 
+> [!NOTE]
+> **Beta status (0.x):** This is pre-1.0 software; CLI flags, output file names, and `~/.config/acta/config.json` fields may change between minor releases.
+
 **`acta`** is a lightweight, single-binary Go daemon and CLI (zero external Go dependencies) for Linux with **PipeWire**. It automatically captures audio-only video calls (browsers, Teams, Google Meet, Zoom, Slack) and turns them into timestamped transcripts and structured Markdown meeting minutes **100% locally and privately** — no intrusive meeting bots, no screen capture, and no cloud uploads.
 
 > [!IMPORTANT]
@@ -15,7 +18,7 @@
 
 ## Key Features
 
-- **100% automatic PipeWire detection:** watches audio graph events (`pw-dump -m`) and starts recording when an allowed app activates both microphone and audio playback (ignoring passive music or video playback).
+- **100% automatic PipeWire detection:** watches audio graph events (`pw-dump -m`) and starts recording when an allowed app activates both microphone and audio playback (ignoring passive music or video playback — see [Known Limitations](#known-limitations) for the open-microphone caveat).
 - **Audio-only with stereo channel separation & optional local diarization:** records compact stereo `.opus` (**Left** = your microphone, **Right** = remote call audio) for clean attribution and per-channel telemetry. Optionally (`asr_diarize: true`), separates remote participants into session-scoped anonymous labels (`Me / Speaker 1 / Speaker 2` or `Yo / Hablante 1 / Hablante 2`) via native GGUF Sortformer or `--diarize-speakers` — with zero persistent biometrics or voiceprint databases.
 - **Comfortable audio archive:** captures and transcribes in stereo L/R internally, then mixes archived `audio/recording.opus` down to centered mono (`archive_audio_mono: true` by default) for natural headphone playback.
 - **Resilient against drops, power loss, and false positives:**
@@ -25,12 +28,21 @@
   - Automatic relinking when switching Bluetooth or USB headsets mid-call.
   - Crash-safe persistent spool (`~/.local/share/acta/spool`) with automatic orphan segment recovery on daemon startup.
 - **Real-time signal telemetry:** computes per-channel RMS/dBFS levels in memory and fires desktop alerts on muted/dead microphone, silent remote channel at start, prolonged channel asymmetry, or extended dead air (auto-stop).
-- **Decoupled sequential post-processing:** uses ~15 MB RAM while recording; once the call ends, transcribes offline with **Cohere Transcribe 2 / Nano** (via `CrispASR`) to produce a full timestamped `transcript.md` (or `transcripcion.md` with `--lang es`). Optionally (**beta**), if a local OpenAI-compatible LLM server (**Ollama**, **vLLM**, or `llama-server`) is running, it generates `README.md` and `minutes.md` (`acuerdos.md`) — using chunked map-reduce synthesis on long calls so middle sections are never dropped. When no LLM is reachable, `acta` keeps the session folder clean (no empty placeholder minutes file) and lets you run `acta summarize <folder>` later.
+- **Decoupled sequential post-processing:** low memory while recording (measured around 60–80 MB RSS for `acta` + `ffmpeg` in real PipeWire tests); once the call ends, it transcribes offline with **Cohere Transcribe 2 / Nano** (via `CrispASR`; the model loads in a separate process, measured at ~590 MB RSS for Nano and ~1.7 GB for q6) to produce a full timestamped `transcript.md` (or `transcripcion.md` with `--lang es`). Optionally (**beta**), if a local OpenAI-compatible LLM server (**Ollama**, **vLLM**, or `llama-server`) is running, it generates `README.md` and `minutes.md` (`acuerdos.md`) — using chunked map-reduce synthesis on long calls so middle sections are never dropped. When no LLM is reachable, `acta` keeps the session folder clean (no empty placeholder minutes file) and lets you run `acta summarize <folder>` later.
 - **Bilingual defaults & optional auto language detection:** English by default, with built-in Spanish preset (`--lang es`) and automatic per-session language detection (`--lang auto` / `asr_language: "auto"` + `summary_language: "auto"`).
 
 ---
 
 ## System Requirements (Linux)
+
+### Tested environments
+
+- **Fedora Linux 45** (KDE Plasma, `x86_64`, PipeWire, systemd)
+- **CachyOS** (KDE Plasma, `x86_64`, PipeWire, systemd)
+
+**Experimental / untested:** Linux `aarch64` and non-`systemd` init systems (Void, Gentoo OpenRC, Artix, etc.). Other desktop environments and audio setups have not been validated yet; reports are welcome.
+
+### Dependencies
 
 - **PipeWire** (`pw-dump`, `pipewire-pulse` / `pactl`, optionally `wpctl`)
 - **FFmpeg** (`ffmpeg` and `ffprobe` with `libopus` and `pulse` support)
@@ -43,9 +55,9 @@
 
 ## Quick Installation
 
-### Interactive wizard & automated installer (`Linux x86_64 / aarch64`, no root required)
+### Interactive wizard & automated installer (`Linux x86_64` tested; `aarch64` experimental, no root required)
 
-`deploy/install.sh` installs strictly inside `$HOME`, pins exact release versions and commit revisions, verifies SHA-256 checksums for every download (without `curl | sh` or `sudo`), and works on both `systemd` and non-`systemd` Linux distributions (Void, Gentoo OpenRC, Artix, etc.). Building the `acta` binary with the installer requires **Go 1.24+** in `PATH` (on Fedora: `sudo dnf install golang`; if `go` is absent it reuses an existing `~/.local/bin/acta` binary):
+`deploy/install.sh` installs strictly inside `$HOME`, pins exact release versions and commit revisions, verifies SHA-256 checksums for every download (without `curl | sh` or `sudo`), and targets `x86_64` Linux with PipeWire and `systemd --user`. Linux `aarch64` and non-`systemd` distributions (Void, Gentoo OpenRC, Artix, etc.) are **experimental and untested**. Building the `acta` binary with the installer requires **Go 1.24+** in `PATH` (on Fedora: `sudo dnf install golang`; if `go` is absent it reuses an existing `~/.local/bin/acta` binary):
 
 ```bash
 chmod +x deploy/install.sh
@@ -120,6 +132,23 @@ It exercises real PipeWire (`pw-dump`, `pw-dump -m`, `pactl`, `paplay`, `parec`)
 
 - **Browser with an open microphone stream can be detected as a call.** Detection requires a running audio input *and* a running audio output from the same app listed in `allowed_apps`. If a browser keeps a microphone stream open (for example, a tab with microphone permission left active) while playing a video, it is indistinguishable from a WebRTC call and a recording starts. Workaround: close the tab holding the microphone, run `acta pause`, or remove the app from `allowed_apps`. Planned fix: require real audio activity on the input stream before recording.
 
+---
+
+## Reporting Bugs
+
+Please open an issue at [github.com/ouarIT/acta/issues](https://github.com/ouarIT/acta/issues).
+
+To help diagnose the problem, include:
+
+- The output of `acta doctor`.
+- Recent daemon logs: `journalctl --user -u acta.service -n 200 --no-pager`.
+- `acta version`, your Linux distribution and desktop environment, and versions of PipeWire, FFmpeg, and CrispASR.
+- Clear reproduction steps (which app was in `allowed_apps`, whether audio was muted, etc.).
+
+**Do not attach audio recordings, transcripts, participant names, or other sensitive data.** Redact usernames and personal paths from `acta doctor` and journal logs before posting.
+
+---
+
 ## Personal Configuration
 
 Configuration lives outside the repository at `~/.config/acta/config.json`. Key settings include:
@@ -164,4 +193,6 @@ This repository does not redistribute third-party binaries or model weights; ins
 | **NVIDIA Nemotron-3-Diarization GGUF** (optional Sortformer diarization) | OpenMDW-1.1 | [nvidia/Nemotron-3-Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization) |
 | **PipeWire** & **FFmpeg** | MIT / LGPL / GPL (invoked as system subprocesses) | Linux system packages |
 
-Copyright (C) 2026 Orlando Aguilar — `orlando.aguilar@ouarit.com`
+License metadata verified against the upstream Hugging Face model cards (Cohere Transcribe 2 / Nano and `cstr` GGUF repositories: Apache-2.0; NVIDIA Nemotron-3-Diarization: OpenMDW-1.1) and the CrispASR repository LICENSE (MIT) on 2026-12-16.
+
+Copyright (C) 2026 Orlando Aguilar
