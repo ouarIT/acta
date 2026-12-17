@@ -51,7 +51,11 @@ func (n *Notifier) Send(key, urgency, icon, title, body string, cooldown time.Du
 	}
 	args = append(args, title, body)
 	cmd := exec.Command(path, args...)
-	_ = cmd.Start()
+	if err := cmd.Start(); err == nil {
+		go func() {
+			_ = cmd.Wait()
+		}()
+	}
 }
 
 func (n *Notifier) Info(key, title, body string, cooldown time.Duration) {

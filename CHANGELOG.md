@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `deploy/install.sh` now builds with `-buildvcs=false` for read-only/cross-UID checkouts, restarts `acta.service` on re-install, and degrades gracefully with manual activation instructions when no `systemd --user` session bus is active (e.g., containers or headless SSH).
 
 ### Fixed
+- Fixed zombie `notify-send` child processes in `internal/notify/notify.go` by reaping spawned notification commands asynchronously with `cmd.Wait()`.
 - Fixed live PipeWire recording on FFmpeg 9+ by removing the deprecated input `-thread_queue_size` flag from `internal/recorder/recorder.go`.
 - Fixed argument parsing in `deploy/install.sh` when `--profile` is passed without a value.
 - Fixed potential partial/corrupted model files in `deploy/install.sh` by downloading into a temporary directory inside `$HOME/.cache/acta` and verifying SHA-256 before moving into place.
