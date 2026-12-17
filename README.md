@@ -34,6 +34,7 @@
 
 - **PipeWire** (`pw-dump`, `pipewire-pulse` / `pactl`, optionally `wpctl`)
 - **FFmpeg** (`ffmpeg` and `ffprobe` with `libopus` and `pulse` support)
+- **Go 1.24+** (build requirement: `deploy/install.sh` compiles `acta` when `go` is available, otherwise reuses an existing `~/.local/bin/acta` binary)
 - **Desktop notifications** (`notify-send`, recommended; enabled by default to alert whenever automatic recording starts)
 - **Local ASR engine:** [CrispASR](https://github.com/CrispStrobe/CrispASR) (`libvulkan.so.1` / `vulkan-loader` runtime library) + GGUF weights for [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) or [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
 - **Local LLM (optional, beta — for automated minutes):** [Ollama](https://ollama.com/), [vLLM](https://github.com/vllm-project/vllm), or any local `/v1/chat/completions` server. If no LLM is reachable when a call ends, `acta` still saves the complete Markdown transcript (ready to feed into your preferred chat/LLM tool, or summarize later with `acta summarize`).
@@ -44,7 +45,7 @@
 
 ### Interactive wizard & automated installer (`Linux x86_64 / aarch64`, no root required)
 
-`deploy/install.sh` installs strictly inside `$HOME`, pins exact release versions and commit revisions, verifies SHA-256 checksums for every download (without `curl | sh` or `sudo`), and works on both `systemd` and non-`systemd` Linux distributions (Void, Gentoo OpenRC, Artix, etc.):
+`deploy/install.sh` installs strictly inside `$HOME`, pins exact release versions and commit revisions, verifies SHA-256 checksums for every download (without `curl | sh` or `sudo`), and works on both `systemd` and non-`systemd` Linux distributions (Void, Gentoo OpenRC, Artix, etc.). Building the `acta` binary with the installer requires **Go 1.24+** in `PATH` (if `go` is absent it reuses an existing `~/.local/bin/acta` binary):
 
 ```bash
 chmod +x deploy/install.sh
@@ -73,7 +74,28 @@ mkdir -p ~/.config/systemd/user
 cp deploy/acta.service ~/.config/systemd/user/acta.service
 systemctl --user daemon-reload
 systemctl --user enable --now acta.service
+systemctl --user status acta.service        # check current service state
+journalctl --user -u acta.service -f       # follow daemon logs
 ```
+
+Useful service controls: `systemctl --user restart acta.service` after rebuilding or changing configuration, and `journalctl --user -u acta.service -n 100` to inspect recent logs.
+
+### Testing (unit vs. live external contracts)
+
+The default suite is hermetic and fast (fakes/fixtures for logic, FSM, property, fuzz, and race tests):
+
+```bash
+CGO_ENABLED=0 go test ./...
+CGO_ENABLED=0 go test -race ./...
+```
+
+To verify that external tool contracts have not drifted, run the live integration suite against the tools installed on your system:
+
+```bash
+go test -tags=integration ./...
+```
+
+It exercises real PipeWire (`pw-dump`, `pw-dump -m`, `pactl`, `paplay`, `parec`), real FFmpeg with production recorder arguments, real `notify-send`, and real CrispASR flags/JSON. Set `ACTA_LIVE_AUDIO=/path/to/speech.opus` to also run the full FFmpeg + CrispASR pipeline end-to-end (the sample is copied to a temporary directory and never modified). Optional overrides: `ACTA_ASR_BINARY` and `ACTA_ASR_MODEL`; tests skip with an explicit reason if a local session or asset is unavailable.
 
 ---
 
@@ -93,6 +115,10 @@ systemctl --user enable --now acta.service
 | `acta version` | Print version and license information. |
 
 ---
+
+## Known Limitations
+
+- **Browser with an open microphone stream can be detected as a call.** Detection requires a running audio input *and* a running audio output from the same app listed in `allowed_apps`. If a browser keeps a microphone stream open (for example, a tab with microphone permission left active) while playing a video, it is indistinguishable from a WebRTC call and a recording starts. Workaround: close the tab holding the microphone, run `acta pause`, or remove the app from `allowed_apps`. Planned fix: require real audio activity on the input stream before recording.
 
 ## Personal Configuration
 

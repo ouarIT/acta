@@ -221,6 +221,90 @@ fi
 	}
 }
 
+func TestTranscribeStereo_NoSpeechChannelDoesNotLoseSession(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not available")
+	}
+	dir := t.TempDir()
+	audioPath := filepath.Join(dir, "stereo.wav")
+	cmd := exec.Command("ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+		"-f", "lavfi", "-i", "sine=frequency=880:duration=1",
+		"-filter_complex", "[0:a][1:a]join=inputs=2:channel_layout=stereo[st]",
+		"-map", "[st]", "-ar", "16000", "-c:a", "pcm_s16le", audioPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg fixture generation failed: %v: %s", err, string(out))
+	}
+	fakeModel := filepath.Join(dir, "asr.gguf")
+	if err := os.WriteFile(fakeModel, []byte("gguf"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate CrispASR --vad behavior: exit 0 without creating JSON when a
+	// channel has no detectable speech, while the other channel succeeds.
+	fakeBin := filepath.Join(dir, "mock-crispasr")
+	script := `#!/usr/bin/env bash
+set -euo pipefail
+OUTBASE=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -of) OUTBASE="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [[ "$OUTBASE" == *"out_${NO_SPEECH_TAG}" ]]; then
+  echo "crispasr: warning: no speech detected" >&2
+  exit 0
+fi
+cat > "${OUTBASE}.json" <<'JSON'
+{"crispasr":{"backend":"cohere_v2","model":"asr.gguf","language":"en"},"transcription":[{"offsets":{"from":0,"to":1000},"text":"Speech from audible channel"}]}
+JSON
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultLaptopConfig()
+	cfg.ASRBinary = fakeBin
+	cfg.ASRModelPath = fakeModel
+	cfg.ASRLanguage = "en"
+	cfg.SummaryLanguage = "en"
+	cfg.ASRVADEnabled = true
+
+	for _, tc := range []struct {
+		noSpeechTag string
+		wantSpeaker string
+	}{
+		{noSpeechTag: "left", wantSpeaker: cfg.SpeakerRemote},
+		{noSpeechTag: "right", wantSpeaker: cfg.SpeakerSelf},
+	} {
+		t.Run("no-speech-"+tc.noSpeechTag, func(t *testing.T) {
+			t.Setenv("NO_SPEECH_TAG", tc.noSpeechTag)
+			res, err := Transcribe(context.Background(), cfg, audioPath, true)
+			if err != nil {
+				t.Fatalf("Transcribe must not lose the session when one channel has no speech: %v", err)
+			}
+			if len(res.Segments) != 1 {
+				t.Fatalf("got %d segments, want 1 from the audible channel: %+v", len(res.Segments), res.Segments)
+			}
+			if res.Segments[0].Speaker != tc.wantSpeaker || res.Segments[0].Text != "Speech from audible channel" {
+				t.Fatalf("unexpected surviving segment: %+v", res.Segments[0])
+			}
+		})
+	}
+
+	// Mono no-speech (exit 0, no JSON) should also degrade to an empty result without error;
+	// the pipeline still reports the explicit "transcript is empty" message.
+	t.Setenv("NO_SPEECH_TAG", "mono")
+	res, err := Transcribe(context.Background(), cfg, audioPath, false)
+	if err != nil {
+		t.Fatalf("mono no-speech should return empty result without error, got: %v", err)
+	}
+	if len(res.Segments) != 0 {
+		t.Fatalf("expected 0 segments for mono no-speech, got %+v", res.Segments)
+	}
+}
+
 func assertContainsFlag(t *testing.T, args []string, flag string) {
 	t.Helper()
 	if !slices.Contains(args, flag) {

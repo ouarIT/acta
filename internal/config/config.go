@@ -33,16 +33,16 @@ type Config struct {
 
 	// ASR (CrispASR + Cohere Transcribe 2 / Nano)
 	ASRBinary           string `json:"asr_binary"`
-	ASRBackend          string `json:"asr_backend"`                      // "cohere_v2"
-	ASRModelPath        string `json:"asr_model_path"`                   // path to GGUF weights
-	ASRGpuBackend       string `json:"asr_gpu_backend"`                  // "vulkan", "cpu", or "auto"
-	ASRLanguage         string `json:"asr_language"`                     // ISO-639-1 code (e.g. "en", "es") or "auto"
-	SummaryLanguage     string `json:"summary_language,omitempty"`       // "en" (default), "es", or "auto"
-	ASRMode             string `json:"asr_mode"`                         // "clean" or "verbatim"
+	ASRBackend          string `json:"asr_backend"`                // "cohere_v2"
+	ASRModelPath        string `json:"asr_model_path"`             // path to GGUF weights
+	ASRGpuBackend       string `json:"asr_gpu_backend"`            // "vulkan", "cpu", or "auto"
+	ASRLanguage         string `json:"asr_language"`               // ISO-639-1 code (e.g. "en", "es") or "auto"
+	SummaryLanguage     string `json:"summary_language,omitempty"` // "en" (default), "es", or "auto"
+	ASRMode             string `json:"asr_mode"`                   // "clean" or "verbatim"
 	ASRThreads          int    `json:"asr_threads"`
 	ASRVADEnabled       bool   `json:"asr_vad_enabled"`
-	ASRDiarize          bool   `json:"asr_diarize"`                      // optional local speaker diarization (no persistent biometrics)
-	ASRDiarizeModelPath string `json:"asr_diarize_model_path,omitempty"` // path to sortformer GGUF weights (optional)
+	ASRDiarize          bool   `json:"asr_diarize"`            // optional local speaker diarization (no persistent biometrics)
+	ASRDiarizeModelPath string `json:"asr_diarize_model_path"` // path to sortformer GGUF weights (empty = session-scoped clustering)
 
 	// LLM endpoints tried in order (OpenAI-compatible: Ollama, vLLM, llama-server)
 	LLMEndpoints  []LLMEndpoint `json:"llm_endpoints"`
@@ -124,6 +124,11 @@ func RuntimeDir() string {
 // SocketPath returns the UNIX domain socket path for daemon IPC.
 func SocketPath() string {
 	return filepath.Join(RuntimeDir(), "acta.sock")
+}
+
+// LockPath returns the single-instance daemon lock file path.
+func LockPath() string {
+	return filepath.Join(RuntimeDir(), "acta.lock")
 }
 
 // ModelsDir returns ${XDG_DATA_HOME:-$HOME/.local/share}/acta/models.

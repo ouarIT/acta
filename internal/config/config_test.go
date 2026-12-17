@@ -130,3 +130,24 @@ func TestLoadLegacyConfigWithoutSummaryLanguage(t *testing.T) {
 		t.Fatalf("expected ArchiveAudioMono=true when omitted from legacy config")
 	}
 }
+
+func TestSaveLoadPreservesEmptyDiarizeModelPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	cfg := DefaultLaptopConfig()
+	cfg.ASRDiarize = true
+	cfg.ASRDiarizeModelPath = ""
+
+	if err := Save(cfg, path); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if !loaded.ASRDiarize {
+		t.Fatalf("expected ASRDiarize=true after round-trip")
+	}
+	if loaded.ASRDiarizeModelPath != "" {
+		t.Fatalf("expected empty ASRDiarizeModelPath preserved after Save+Load, got %q", loaded.ASRDiarizeModelPath)
+	}
+}

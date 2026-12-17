@@ -1,0 +1,100 @@
+[
+  {
+    "id": 30,
+    "type": "PipeWire:Interface:Metadata",
+    "metadata": [
+      { "key": "default.audio.sink", "value": { "name": "alsa_output.pci-0000_00_1f.3.analog-stereo" } },
+      { "key": "default.audio.source", "value": { "name": "alsa_input.pci-0000_00_1f.3.analog-stereo" } }
+    ]
+  },
+  {
+    "id": 41,
+    "type": "PipeWire:Interface:Node",
+    "info": {
+      "state": "running",
+      "props": {
+        "media.class": "Stream/Output/Audio",
+        "node.name": "mpv",
+        "application.name": "mpv",
+        "application.process.binary": "mpv"
+      }
+    }
+  }
+]
+[
+  {
+    "id": 50,
+    "type": "PipeWire:Interface:Node",
+    "info": {
+      "state": "suspended",
+      "props": {
+        "media.class": "Stream/Input/Audio",
+        "node.name": "Firefox-input",
+        "application.name": "Firefox",
+        "application.process.binary": "firefox-esr"
+      }
+    }
+  },
+  {
+    "id": 51,
+    "type": "PipeWire:Interface:Node",
+    "info": {
+      "state": "suspended",
+      "props": {
+        "media.class": "Stream/Output/Audio",
+        "node.name": "Firefox-output",
+        "application.name": "Firefox",
+        "application.process.binary": "firefox-esr"
+      }
+    }
+  }
+]
+[
+  {
+    "id": 50,
+    "type": "PipeWire:Interface:Node",
+    "info": {
+      "state": "running"
+    }
+  },
+  {
+    "id": 51,
+    "type": "PipeWire:Interface:Node",
+    "info": {
+      "state": "running"
+    }
+  }
+]
+[
+  {
+    "id": 30,
+    "type": "PipeWire:Interface:Metadata",
+    "metadata": [
+      { "key": "default.audio.sink", "value": "{\"name\":\"alsa_output.usb-headset.analog-stereo\"}" },
+      { "key": "default.audio.source", "value": { "name": "alsa_input.usb-headset.mono-fallback" } }
+    ]
+  },
+  {
+    "id": 60,
+    "type": "PipeWire:Interface:Node",
+    "info": {
+      "state": "running",
+      "props": {
+        "media.class": "Stream/Input/Audio",
+        "node.name": "acta-recorder-mic",
+        "application.name": "acta-recorder",
+        "application.process.binary": "ffmpeg"
+      }
+    }
+  }
+]
+[
+  {
+    "id": 50,
+    "info": null
+  },
+  {
+    "id": 51,
+    "info": null
+  }
+]

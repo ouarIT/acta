@@ -16,8 +16,8 @@ import (
 
 	"github.com/ouarIT/acta/internal/config"
 	"github.com/ouarIT/acta/internal/notify"
-	"github.com/ouarIT/acta/internal/pipewire"
 	"github.com/ouarIT/acta/internal/pipeline"
+	"github.com/ouarIT/acta/internal/pipewire"
 	"github.com/ouarIT/acta/internal/recorder"
 	"github.com/ouarIT/acta/internal/signal"
 )
@@ -59,13 +59,43 @@ type IPCResponse struct {
 	Status  *StatusResponse `json:"status,omitempty"`
 }
 
+type recordingSession interface {
+	RotateIfDevicesChanged() (bool, error)
+	PauseSegment()
+	ResumeSegment() error
+	Finish() (string, time.Duration, error)
+	Discard()
+	StartedAt() time.Time
+}
+
+type jobQueue interface {
+	Start(ctx context.Context)
+	Enqueue(job pipeline.Job)
+	QueueStatus() (string, int)
+}
+
+type snapshotSource interface {
+	Run(ctx context.Context, onChange func(pipewire.Snapshot)) error
+	Current() pipewire.Snapshot
+}
+
+type alertNotifier interface {
+	Info(key, title, body string, cooldown time.Duration)
+	Warn(key, title, body string, cooldown time.Duration)
+	Done(title, body string)
+}
+
 // Daemon coordinates PipeWire call detection, automatic stereo recording, signal telemetry,
 // desktop notifications, sequential post-processing, and UNIX socket control.
 type Daemon struct {
-	cfg      *config.Config
-	notifier *notify.Notifier
-	monitor  *pipewire.Monitor
-	worker   *pipeline.Worker
+	cfg          *config.Config
+	notifier     alertNotifier
+	monitor      snapshotSource
+	worker       jobQueue
+	now          func() time.Time
+	tickInterval time.Duration
+	startSession func(*signal.Analyzer) (recordingSession, error)
+	recoverSpool func(string) ([]recorder.OrphanRecording, []string)
 
 	mu            sync.Mutex
 	state         State
@@ -73,7 +103,7 @@ type Daemon struct {
 	preValSince   time.Time
 	graceSince    time.Time
 	pausedUntil   *time.Time
-	session       *recorder.Session
+	session       recordingSession
 	analyzer      *signal.Analyzer
 	lastSink      string
 	lastSource    string
@@ -83,10 +113,16 @@ type Daemon struct {
 func New(cfg *config.Config) *Daemon {
 	notifier := notify.New(cfg.NotificationsEnabled)
 	return &Daemon{
-		cfg:           cfg,
-		notifier:      notifier,
-		monitor:       pipewire.NewMonitor(cfg.AllowedApps),
-		worker:        pipeline.NewWorker(cfg, notifier),
+		cfg:          cfg,
+		notifier:     notifier,
+		monitor:      pipewire.NewMonitor(cfg.AllowedApps),
+		worker:       pipeline.NewWorker(cfg, notifier),
+		now:          time.Now,
+		tickInterval: 1 * time.Second,
+		startSession: func(a *signal.Analyzer) (recordingSession, error) {
+			return recorder.StartSession(a)
+		},
+		recoverSpool:  recorder.RecoverOrphans,
 		state:         StateWatching,
 		deadAirStopCh: make(chan struct{}, 1),
 	}
@@ -94,6 +130,12 @@ func New(cfg *config.Config) *Daemon {
 
 // Run starts the daemon loop, PipeWire watcher, worker queue, and UNIX IPC server.
 func (d *Daemon) Run(ctx context.Context) error {
+	lock, err := acquireInstanceLock()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+
 	d.worker.Start(ctx)
 	d.recoverSpoolOrphans()
 
@@ -120,7 +162,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.cfg.Profile, d.cfg.OutputDir, len(d.cfg.AllowedApps))
 	d.notifier.Info("daemon-start", "Acta active", "Automatically monitoring video call audio.", 10*time.Second)
 
-	ticker := time.NewTicker(1 * time.Second)
+	interval := d.tickInterval
+	if interval <= 0 {
+		interval = 1 * time.Second
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
@@ -139,7 +185,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 }
 
 func (d *Daemon) recoverSpoolOrphans() {
-	recovered, warnings := recorder.RecoverOrphans(config.SpoolDir())
+	recovered, warnings := d.recoverSpool(config.SpoolDir())
 	for _, w := range warnings {
 		log.Printf("[daemon] spool warning: %s", w)
 	}
@@ -169,10 +215,10 @@ func (d *Daemon) handleTick(snap pipewire.Snapshot) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	now := time.Now()
+	now := d.now()
 
 	if d.state == StatePausedManual {
-		if d.pausedUntil != nil && now.After(*d.pausedUntil) {
+		if d.pausedUntil != nil && !now.Before(*d.pausedUntil) {
 			d.pausedUntil = nil
 			d.state = StateWatching
 			log.Printf("[daemon] manual pause expired -> watching")
@@ -194,7 +240,11 @@ func (d *Daemon) handleTick(snap pipewire.Snapshot) {
 		if !snap.CallActive {
 			d.state = StateWatching
 			d.activeApp = ""
+			d.preValSince = time.Time{}
 			return
+		}
+		if snap.ActiveApp != "" {
+			d.activeApp = snap.ActiveApp
 		}
 		if now.Sub(d.preValSince) >= time.Duration(d.cfg.DebounceStartSec)*time.Second {
 			d.startRecordingLocked(snap)
@@ -203,14 +253,19 @@ func (d *Daemon) handleTick(snap pipewire.Snapshot) {
 	case StateRecording:
 		if (snap.DefaultSink != "" && snap.DefaultSink != d.lastSink) ||
 			(snap.DefaultSource != "" && snap.DefaultSource != d.lastSource) {
-			d.lastSink = snap.DefaultSink
-			d.lastSource = snap.DefaultSource
 			if d.session != nil {
 				if rotated, err := d.session.RotateIfDevicesChanged(); err != nil {
 					log.Printf("[daemon] failed to relink audio device: %v", err)
-				} else if rotated {
-					d.notifier.Info("device-swap", "Audio device changed", "Automatically relinked to the new PipeWire device.", 15*time.Second)
+				} else {
+					d.lastSink = snap.DefaultSink
+					d.lastSource = snap.DefaultSource
+					if rotated {
+						d.notifier.Info("device-swap", "Audio device changed", "Automatically relinked to the new PipeWire device.", 15*time.Second)
+					}
 				}
+			} else {
+				d.lastSink = snap.DefaultSink
+				d.lastSource = snap.DefaultSource
 			}
 		}
 
@@ -230,6 +285,7 @@ func (d *Daemon) handleTick(snap pipewire.Snapshot) {
 					log.Printf("[daemon] failed to resume segment after reconnect: %v", err)
 				} else {
 					d.state = StateRecording
+					d.graceSince = time.Time{}
 					log.Printf("[daemon] call reconnected within grace window -> continuing same session")
 					return
 				}
@@ -277,17 +333,21 @@ func (d *Daemon) startRecordingLocked(snap pipewire.Snapshot) {
 		}
 	})
 
-	sess, err := recorder.StartSession(analyzer)
+	sess, err := d.startSession(analyzer)
 	if err != nil {
 		log.Printf("[daemon] failed to start recording: %v", err)
 		d.notifier.Warn("rec-err", "Failed to start recording", err.Error(), 30*time.Second)
 		d.state = StateWatching
+		d.activeApp = ""
+		d.preValSince = time.Time{}
 		return
 	}
 
 	d.session = sess
 	d.analyzer = analyzer
 	d.state = StateRecording
+	d.preValSince = time.Time{}
+	d.graceSince = time.Time{}
 	d.lastSink = snap.DefaultSink
 	d.lastSource = snap.DefaultSource
 
@@ -313,7 +373,11 @@ func (d *Daemon) finishRecordingLocked(reason string) {
 	d.session = nil
 	d.analyzer = nil
 	d.activeApp = ""
-	d.state = StateWatching
+	d.preValSince = time.Time{}
+	d.graceSince = time.Time{}
+	if d.state != StatePausedManual {
+		d.state = StateWatching
+	}
 
 	if sess == nil {
 		return
@@ -419,27 +483,36 @@ func (d *Daemon) handleIPCConn(conn net.Conn) {
 	case "status":
 		resp = IPCResponse{OK: true, Status: d.getStatus()}
 	case "pause":
+		var parsedUntil *time.Time
+		var msg string
+		if req.Duration != "" {
+			dur, err := time.ParseDuration(req.Duration)
+			if err != nil || dur <= 0 {
+				resp = IPCResponse{
+					OK:      false,
+					Message: fmt.Sprintf("invalid pause duration %q (use a positive duration like '30m' or '1h')", req.Duration),
+				}
+				break
+			}
+			until := d.now().Add(dur)
+			parsedUntil = &until
+			msg = fmt.Sprintf("Paused until %s", until.Format("15:04:05"))
+		} else {
+			msg = "Paused indefinitely (run 'acta resume' to resume)"
+		}
 		d.mu.Lock()
 		if d.session != nil {
 			d.session.Discard()
 			d.session = nil
 			d.analyzer = nil
 		}
+		d.activeApp = ""
+		d.preValSince = time.Time{}
+		d.graceSince = time.Time{}
 		d.state = StatePausedManual
-		if req.Duration != "" {
-			if dur, err := time.ParseDuration(req.Duration); err == nil && dur > 0 {
-				until := time.Now().Add(dur)
-				d.pausedUntil = &until
-				resp = IPCResponse{OK: true, Message: fmt.Sprintf("Paused until %s", until.Format("15:04:05"))}
-			} else {
-				d.pausedUntil = nil
-				resp = IPCResponse{OK: true, Message: "Paused indefinitely (run 'acta resume' to resume)"}
-			}
-		} else {
-			d.pausedUntil = nil
-			resp = IPCResponse{OK: true, Message: "Paused indefinitely (run 'acta resume' to resume)"}
-		}
+		d.pausedUntil = parsedUntil
 		d.mu.Unlock()
+		resp = IPCResponse{OK: true, Message: msg}
 	case "resume":
 		d.mu.Lock()
 		d.pausedUntil = nil

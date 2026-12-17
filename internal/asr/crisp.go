@@ -7,7 +7,9 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"os/exec"
@@ -63,6 +65,10 @@ type crispJSON struct {
 
 var inlineSpeakerRe = regexp.MustCompile(`(?i)^\s*[\(\[]\s*(speaker[\s_-]*\d+)\s*[\)\]]\s*:?\s*`)
 
+// errNoSpeech indicates CrispASR exited successfully but produced no JSON output
+// because VAD found no speech in that channel (for example, a muted microphone).
+var errNoSpeech = errors.New("crispasr reported no speech")
+
 // Transcribe runs CrispASR (Cohere Transcribe 2 / Nano) on an audio/video file.
 // When stereoSplit is true, Left channel is attributed to SpeakerSelf and Right channel to SpeakerRemote
 // (or diarized Speaker 1/2 / Hablante 1/2 when cfg.ASRDiarize is true).
@@ -110,21 +116,27 @@ func Transcribe(ctx context.Context, cfg *config.Config, inputPath string, stere
 
 		if wavHasSignal(leftWav, -60.0) {
 			segs, detLang, err := runCrispSingle(ctx, cfg, leftWav, tmpDir, "left", cfg.SpeakerSelf, false, summaryLang, "")
-			if err != nil {
+			if errors.Is(err, errNoSpeech) {
+				log.Printf("[asr] left channel (%s): no speech detected; skipping channel", cfg.SpeakerSelf)
+			} else if err != nil {
 				return nil, fmt.Errorf("failed to transcribe left channel (%s): %w", cfg.SpeakerSelf, err)
+			} else {
+				leftSegs = segs
+				leftLang = detLang
+				all = append(all, segs...)
 			}
-			leftSegs = segs
-			leftLang = detLang
-			all = append(all, segs...)
 		}
 		if wavHasSignal(rightWav, -60.0) {
 			segs, detLang, err := runCrispSingle(ctx, cfg, rightWav, tmpDir, "right", cfg.SpeakerRemote, cfg.ASRDiarize, summaryLang, leftLang)
-			if err != nil {
+			if errors.Is(err, errNoSpeech) {
+				log.Printf("[asr] right channel (%s): no speech detected; skipping channel", cfg.SpeakerRemote)
+			} else if err != nil {
 				return nil, fmt.Errorf("failed to transcribe right channel (%s): %w", cfg.SpeakerRemote, err)
+			} else {
+				rightSegs = segs
+				rightLang = detLang
+				all = append(all, segs...)
 			}
-			rightSegs = segs
-			rightLang = detLang
-			all = append(all, segs...)
 		}
 
 		if det := chooseDetectedLanguage(leftLang, len(leftSegs), rightLang, len(rightSegs)); det != "" {
@@ -144,7 +156,7 @@ func Transcribe(ctx context.Context, cfg *config.Config, inputPath string, stere
 			return nil, fmt.Errorf("failed to extract mono audio: %w", err)
 		}
 		segs, detLang, err := runCrispSingle(ctx, cfg, monoWav, tmpDir, "mono", "", cfg.ASRDiarize, summaryLang, "")
-		if err != nil {
+		if err != nil && !errors.Is(err, errNoSpeech) {
 			return nil, err
 		}
 		if detLang != "" {
@@ -209,7 +221,12 @@ func runCrispSingle(ctx context.Context, cfg *config.Config, wavPath, tmpDir, ta
 	jsonPath := outBase + ".json"
 	raw, err := os.ReadFile(jsonPath)
 	if err != nil {
-		return nil, "", fmt.Errorf("expected output %s was not created: %w", jsonPath, err)
+		if os.IsNotExist(err) {
+			// With --vad enabled, CrispASR exits 0 and omits the JSON file when a
+			// channel contains no detectable speech (e.g. a muted microphone).
+			return nil, "", fmt.Errorf("%w (no JSON output at %s): %w", errNoSpeech, jsonPath, err)
+		}
+		return nil, "", fmt.Errorf("expected output %s could not be read: %w", jsonPath, err)
 	}
 	return parseCrispJSON(raw, defaultSpeaker, diarize, summaryLang, fallbackLang)
 }

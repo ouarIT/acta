@@ -72,20 +72,13 @@ func StartSessionInDir(spoolDir string, analyzer *signal.Analyzer) (*Session, er
 	return s, nil
 }
 
-func (s *Session) startSegment() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	micSrc, sinkMon := pipewire.ResolvePulseDefaults()
-	segIdx := len(s.segments)
-	segPath := filepath.Join(s.workDir, fmt.Sprintf("seg_%03d.opus", segIdx))
-
+func buildSegmentArgs(micSrc, sinkMon, segPath string) []string {
 	filter := "[0:a]aresample=async=1:first_pts=0,pan=mono|c0=c0[l];" +
 		"[1:a]aresample=async=1:first_pts=0,pan=mono|c0=c0[r];" +
 		"[l][r]join=inputs=2:channel_layout=stereo[st];" +
 		"[st]asplit=2[st_file][st_pcm]"
 
-	args := []string{
+	return []string{
 		"-hide_banner", "-loglevel", "error", "-y",
 		"-f", "pulse", "-i", micSrc,
 		"-f", "pulse", "-i", sinkMon,
@@ -93,6 +86,16 @@ func (s *Session) startSegment() error {
 		"-map", "[st_file]", "-c:a", "libopus", "-b:a", "48k", "-ar", "48000", segPath,
 		"-map", "[st_pcm]", "-f", "s16le", "-ac", "2", "-ar", "16000", "pipe:1",
 	}
+}
+
+func (s *Session) startSegment() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	micSrc, sinkMon := pipewire.ResolvePulseDefaults()
+	segIdx := len(s.segments)
+	segPath := filepath.Join(s.workDir, fmt.Sprintf("seg_%03d.opus", segIdx))
+	args := buildSegmentArgs(micSrc, sinkMon, segPath)
 
 	cmd := exec.Command("ffmpeg", args...)
 	cmd.Env = append(os.Environ(), "PULSE_PROP=application.name=acta-recorder")

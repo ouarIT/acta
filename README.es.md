@@ -34,6 +34,7 @@
 
 - **PipeWire** (`pw-dump`, `pipewire-pulse` / `pactl`, opcionalmente `wpctl`)
 - **FFmpeg** (`ffmpeg` y `ffprobe` con soporte `libopus` y `pulse`)
+- **Go 1.24+** (requisito de compilación: `deploy/install.sh` compila `acta` si `go` está disponible; si no, reutiliza un binario existente en `~/.local/bin/acta`)
 - **Notificaciones de escritorio** (`notify-send`, recomendado; activado por defecto para avisar al iniciar cualquier grabación automática)
 - **Motor ASR local:** [CrispASR](https://github.com/CrispStrobe/CrispASR) (librería de sistema `libvulkan.so.1` / `vulkan-loader`) + pesos GGUF de [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) o [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
 - **LLM local (opcional, beta — para minutas automáticas):** [Ollama](https://ollama.com/), [vLLM](https://github.com/vllm-project/vllm) o cualquier servidor local `/v1/chat/completions`. Si no hay LLM activo al colgar, `acta` guarda la transcripción íntegra en Markdown (lista para usarla en el chat/LLM que prefieras o resumirla después con `acta summarize`).
@@ -44,7 +45,7 @@
 
 ### Wizard interactivo e instalador automático (`Linux x86_64 / aarch64`, sin permisos root)
 
-`deploy/install.sh` instala exclusivamente dentro de `$HOME`, fija versiones y revisiones exactas, verifica checksums SHA-256 en todas las descargas (sin `curl | sh` ni `sudo`), y funciona tanto en distros con `systemd` como sin `systemd` (Void, Gentoo OpenRC, Artix, etc.):
+`deploy/install.sh` instala exclusivamente dentro de `$HOME`, fija versiones y revisiones exactas, verifica checksums SHA-256 en todas las descargas (sin `curl | sh` ni `sudo`), y funciona tanto en distros con `systemd` como sin `systemd` (Void, Gentoo OpenRC, Artix, etc.). Compilar el binario `acta` con el instalador requiere **Go 1.24+** en `PATH` (si no hay `go`, reutiliza un binario existente en `~/.local/bin/acta`):
 
 ```bash
 chmod +x deploy/install.sh
@@ -73,7 +74,28 @@ mkdir -p ~/.config/systemd/user
 cp deploy/acta.service ~/.config/systemd/user/acta.service
 systemctl --user daemon-reload
 systemctl --user enable --now acta.service
+systemctl --user status acta.service        # consulta el estado del servicio
+journalctl --user -u acta.service -f       # sigue los logs del demonio
 ```
+
+Controles útiles: `systemctl --user restart acta.service` tras recompilar o cambiar la configuración, y `journalctl --user -u acta.service -n 100` para revisar los logs recientes.
+
+### Pruebas (unidad vs. contratos externos en vivo)
+
+La suite predeterminada es hermética y rápida (fakes/fixtures para lógica, FSM, propiedades, fuzzing y condiciones de carrera):
+
+```bash
+CGO_ENABLED=0 go test ./...
+CGO_ENABLED=0 go test -race ./...
+```
+
+Para detectar cambios de contrato en las herramientas externas instáladas, ejecuta la suite de integración en vivo:
+
+```bash
+go test -tags=integration ./...
+```
+
+Prueba PipeWire real (`pw-dump`, `pw-dump -m`, `pactl`, `paplay`, `parec`), FFmpeg real con los argumentos de grabación de producción, `notify-send` real y flags/JSON reales de CrispASR. Define `ACTA_LIVE_AUDIO=/ruta/a/voz.opus` para ejecutar también el pipeline completo FFmpeg + CrispASR (la muestra se copia a un directorio temporal y nunca se modifica). Variables opcionales: `ACTA_ASR_BINARY` y `ACTA_ASR_MODEL`; las pruebas se omiten con un motivo explícito si falta una sesión o un recurso local.
 
 ---
 
@@ -93,6 +115,10 @@ systemctl --user enable --now acta.service
 | `acta version` | Muestra versión y licencia. |
 
 ---
+
+## Limitaciones conocidas
+
+- **Un navegador con un stream de micrófono abierto puede detectarse como llamada.** La detección exige una entrada y una salida de audio activas de la misma app incluida en `allowed_apps`. Si un navegador mantiene un stream de micrófono abierto (por ejemplo, una pestaña con permiso de micrófono que quedó activa) mientras reproduce un video, no se distingue de una llamada WebRTC y se inicia una grabación. Solución temporal: cierra la pestaña que usa el micrófono, ejecuta `acta pause` o quita la app de `allowed_apps`. Corrección prevista: exigir actividad de audio real en el stream de entrada antes de grabar.
 
 ## Configuración personal
 

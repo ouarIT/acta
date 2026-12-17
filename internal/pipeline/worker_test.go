@@ -4,8 +4,10 @@
 package pipeline
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -199,6 +201,37 @@ JSON
 	}
 	if _, err := os.Stat(filepath.Join(outDir, "acuerdos.md")); err != nil {
 		t.Fatalf("expected acuerdos.md after SummarizeFolder: %v", err)
+	}
+}
+
+func TestReportCompletion_LogDoesNotClaimMinutesWithoutLLM(t *testing.T) {
+	oldOut := log.Writer()
+	oldFlags := log.Flags()
+	defer func() {
+		log.SetOutput(oldOut)
+		log.SetFlags(oldFlags)
+	}()
+
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	w := NewWorker(config.DefaultLaptopConfig(), notify.New(false))
+
+	w.reportCompletion(processResult{folder: "/tmp/session-no-llm", minutesGenerated: false})
+	logNoLLM := buf.String()
+	if strings.Contains(logNoLLM, "minutes ready") {
+		t.Fatalf("log must not claim minutes ready without an LLM summary: %q", logNoLLM)
+	}
+	for _, want := range []string{"transcript ready", "minutes pending", "/tmp/session-no-llm"} {
+		if !strings.Contains(logNoLLM, want) {
+			t.Fatalf("log missing %q: %q", want, logNoLLM)
+		}
+	}
+
+	buf.Reset()
+	w.reportCompletion(processResult{folder: "/tmp/session-with-llm", minutesGenerated: true})
+	logLLM := buf.String()
+	if !strings.Contains(logLLM, "minutes ready") || strings.Contains(logLLM, "transcript ready") {
+		t.Fatalf("log with generated minutes unexpected: %q", logLLM)
 	}
 }
 

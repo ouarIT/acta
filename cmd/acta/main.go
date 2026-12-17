@@ -7,6 +7,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -20,61 +21,97 @@ import (
 	"github.com/ouarIT/acta/internal/daemon"
 	"github.com/ouarIT/acta/internal/llm"
 	"github.com/ouarIT/acta/internal/notify"
-	"github.com/ouarIT/acta/internal/pipewire"
 	"github.com/ouarIT/acta/internal/pipeline"
+	"github.com/ouarIT/acta/internal/pipewire"
 )
 
 const version = "0.1.0"
 
+type cliDeps struct {
+	lookPath            func(string) (string, error)
+	resolvePulseDefault func() (string, string)
+	isSourceMuted       func() bool
+	sendIPC             func(daemon.IPCRequest) (*daemon.IPCResponse, error)
+	runDaemon           func(context.Context, *config.Config) error
+	processImport       func(context.Context, *config.Config, pipeline.Job) (string, error)
+	summarizeFolder     func(context.Context, *config.Config, string) error
+	now                 func() time.Time
+}
+
+func defaultCLIDeps() cliDeps {
+	return cliDeps{
+		lookPath:            exec.LookPath,
+		resolvePulseDefault: pipewire.ResolvePulseDefaults,
+		isSourceMuted:       pipewire.IsDefaultSourceMuted,
+		sendIPC:             daemon.SendIPC,
+		runDaemon: func(ctx context.Context, cfg *config.Config) error {
+			return daemon.New(cfg).Run(ctx)
+		},
+		processImport: func(ctx context.Context, cfg *config.Config, job pipeline.Job) (string, error) {
+			worker := pipeline.NewWorker(cfg, notify.New(false))
+			return worker.ProcessNow(ctx, job)
+		},
+		summarizeFolder: pipeline.SummarizeFolder,
+		now:             time.Now,
+	}
+}
+
 func main() {
 	log.SetFlags(log.Ldate | log.Ltime)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
-	if len(os.Args) < 2 {
-		printUsage()
-		os.Exit(1)
+	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr, defaultCLIDeps()))
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer, deps cliDeps) int {
+	if len(args) < 1 {
+		printUsage(stdout)
+		return 1
 	}
 
-	sub := os.Args[1]
-	args := os.Args[2:]
+	sub := args[0]
+	subArgs := args[1:]
 
 	var err error
 	switch sub {
 	case "init":
-		err = cmdInit(args)
+		err = cmdInit(subArgs, stdout, stderr)
 	case "doctor":
-		err = cmdDoctor(args)
+		err = cmdDoctor(ctx, subArgs, stdout, deps)
 	case "daemon":
-		err = cmdDaemon(args)
+		err = cmdDaemon(ctx, subArgs, deps)
 	case "status":
-		err = cmdStatus()
+		err = cmdStatus(stdout, deps)
 	case "pause":
-		err = cmdPause(args)
+		err = cmdPause(subArgs, stdout, deps)
 	case "resume":
-		err = cmdSimpleIPC("resume")
+		err = cmdSimpleIPC("resume", stdout, deps)
 	case "stop":
-		err = cmdSimpleIPC("stop")
+		err = cmdSimpleIPC("stop", stdout, deps)
 	case "import":
-		err = cmdImport(args)
+		err = cmdImport(ctx, subArgs, stdout, deps)
 	case "summarize":
-		err = cmdSummarize(args)
+		err = cmdSummarize(ctx, subArgs, stdout, deps)
 	case "version", "-v", "--version":
-		fmt.Printf("acta v%s (Acta, non verba — GPL-3.0-or-later)\n", version)
+		fmt.Fprintf(stdout, "acta v%s (Acta, non verba — GPL-3.0-or-later)\n", version)
 	case "help", "-h", "--help":
-		printUsage()
+		printUsage(stdout)
 	default:
-		fmt.Fprintf(os.Stderr, "Unknown subcommand: %s\n\n", sub)
-		printUsage()
-		os.Exit(1)
+		fmt.Fprintf(stderr, "Unknown subcommand: %s\n\n", sub)
+		printUsage(stderr)
+		return 1
 	}
 
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 1
 	}
+	return 0
 }
 
-func printUsage() {
-	fmt.Printf(`acta v%s — Acta, non verba
+func printUsage(w io.Writer) {
+	fmt.Fprintf(w, `acta v%s — Acta, non verba
 Local daemon that turns meetings into transcripts and actionable minutes
 (PipeWire + Cohere Transcribe 2 + local LLM, 100%% offline).
 
@@ -94,8 +131,9 @@ Commands:
 `, version)
 }
 
-func cmdInit(args []string) error {
-	fs := flag.NewFlagSet("init", flag.ExitOnError)
+func cmdInit(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	profile := fs.String("profile", "desktop", "Configuration profile: desktop or laptop")
 	lang := fs.String("lang", "en", "Default language for ASR and meeting minutes: en, es, or auto")
 	diarize := fs.Bool("diarize", false, "Enable optional local speaker diarization (no persistent biometrics)")
@@ -103,7 +141,9 @@ func cmdInit(args []string) error {
 	extraApps := fs.String("extra-apps", "", "Comma-separated additional apps to include in allowed_apps (e.g. discord)")
 	gpuBackend := fs.String("gpu-backend", "", "Override ASR GPU backend (vulkan, cpu, or auto)")
 	force := fs.Bool("force", false, "Overwrite existing configuration file")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
 	path := config.ConfigPath()
 	if !*force {
@@ -150,180 +190,217 @@ func cmdInit(args []string) error {
 	if err := config.Save(cfg, path); err != nil {
 		return err
 	}
-	fmt.Printf("Configuration created (%s, lang=%s/%s): %s\n", cfg.Profile, cfg.ASRLanguage, cfg.SummaryLanguage, path)
-	fmt.Printf("  ASR Model    : %s\n", cfg.ASRModelPath)
-	fmt.Printf("  Diarization  : %v\n", cfg.ASRDiarize)
-	fmt.Printf("  Archive mono : %v\n", cfg.ArchiveAudioMono)
-	fmt.Printf("  Output       : %s\n", cfg.OutputDir)
+	fmt.Fprintf(stdout, "Configuration created (%s, lang=%s/%s): %s\n", cfg.Profile, cfg.ASRLanguage, cfg.SummaryLanguage, path)
+	fmt.Fprintf(stdout, "  ASR Model    : %s\n", cfg.ASRModelPath)
+	fmt.Fprintf(stdout, "  Diarization  : %v\n", cfg.ASRDiarize)
+	fmt.Fprintf(stdout, "  Archive mono : %v\n", cfg.ArchiveAudioMono)
+	fmt.Fprintf(stdout, "  Output       : %s\n", cfg.OutputDir)
 	return nil
 }
 
-func cmdDoctor(args []string) error {
+func cmdDoctor(ctx context.Context, _ []string, stdout io.Writer, deps cliDeps) error {
 	cfg, err := config.Load("")
 	if err != nil {
 		return err
 	}
 
-	fmt.Printf("=== acta doctor (profile: %s, lang: %s/%s) ===\n", cfg.Profile, cfg.ASRLanguage, cfg.SummaryLanguage)
-	fmt.Printf("Config     : %s\n", config.ConfigPath())
-	fmt.Printf("Spool dir  : %s\n", config.SpoolDir())
-	fmt.Printf("Output dir : %s\n\n", cfg.OutputDir)
+	fmt.Fprintf(stdout, "=== acta doctor (profile: %s, lang: %s/%s) ===\n", cfg.Profile, cfg.ASRLanguage, cfg.SummaryLanguage)
+	fmt.Fprintf(stdout, "Config     : %s\n", config.ConfigPath())
+	fmt.Fprintf(stdout, "Spool dir  : %s\n", config.SpoolDir())
+	fmt.Fprintf(stdout, "Output dir : %s\n\n", cfg.OutputDir)
 
-	fmt.Println("[1] System tools")
+	fmt.Fprintln(stdout, "[1] System tools")
 	bins := []string{"pw-dump", "pactl", "ffmpeg", "ffprobe", "notify-send", cfg.ASRBinary}
 	allOK := true
 	for _, b := range bins {
-		p, err := exec.LookPath(b)
+		p, err := deps.lookPath(b)
 		if err != nil {
-			fmt.Printf("  [FAIL] %-12s -> not found in PATH\n", b)
+			fmt.Fprintf(stdout, "  [FAIL] %-12s -> not found in PATH\n", b)
 			allOK = false
 		} else {
-			fmt.Printf("  [OK]   %-12s -> %s\n", b, p)
+			fmt.Fprintf(stdout, "  [OK]   %-12s -> %s\n", b, p)
 		}
 	}
 
-	fmt.Println("\n[2] ASR & diarization models (GGUF)")
+	fmt.Fprintln(stdout, "\n[2] ASR & diarization models (GGUF)")
 	if info, err := os.Stat(cfg.ASRModelPath); err != nil {
-		fmt.Printf("  [FAIL] %s (not found)\n", cfg.ASRModelPath)
+		fmt.Fprintf(stdout, "  [FAIL] %s (not found)\n", cfg.ASRModelPath)
 		allOK = false
 	} else {
-		fmt.Printf("  [OK]   %s (%.1f MB, backend=%s, gpu=%s)\n",
+		fmt.Fprintf(stdout, "  [OK]   %s (%.1f MB, backend=%s, gpu=%s)\n",
 			cfg.ASRModelPath, float64(info.Size())/1e6, cfg.ASRBackend, cfg.ASRGpuBackend)
 	}
 	if cfg.ASRDiarize {
 		if strings.TrimSpace(cfg.ASRDiarizeModelPath) != "" {
 			if info, err := os.Stat(cfg.ASRDiarizeModelPath); err != nil {
-				fmt.Printf("  [FAIL] Diarization: %s (not found; required when asr_diarize=true)\n", cfg.ASRDiarizeModelPath)
+				fmt.Fprintf(stdout, "  [FAIL] Diarization: %s (not found; required when asr_diarize=true)\n", cfg.ASRDiarizeModelPath)
 				allOK = false
 			} else {
-				fmt.Printf("  [OK]   Diarization: %s (%.1f MB, method=sortformer)\n",
+				fmt.Fprintf(stdout, "  [OK]   Diarization: %s (%.1f MB, method=sortformer)\n",
 					cfg.ASRDiarizeModelPath, float64(info.Size())/1e6)
 			}
 		} else {
-			fmt.Println("  [OK]   Diarization: session-scoped clustering (--diarize-speakers, no biometric DB)")
+			fmt.Fprintln(stdout, "  [OK]   Diarization: session-scoped clustering (--diarize-speakers, no biometric DB)")
 		}
 	} else {
-		fmt.Println("  [INFO] Diarization: disabled (set asr_diarize=true in config.json to enable)")
+		fmt.Fprintln(stdout, "  [INFO] Diarization: disabled (set asr_diarize=true in config.json to enable)")
 	}
 
-	fmt.Println("\n[3] Current PipeWire audio")
-	micSrc, sinkMon := pipewire.ResolvePulseDefaults()
-	muted := pipewire.IsDefaultSourceMuted()
-	fmt.Printf("  Microphone (L) : %s (muted=%v)\n", micSrc, muted)
-	fmt.Printf("  Monitor    (R) : %s\n", sinkMon)
+	fmt.Fprintln(stdout, "\n[3] Current PipeWire audio")
+	micSrc, sinkMon := deps.resolvePulseDefault()
+	muted := deps.isSourceMuted()
+	fmt.Fprintf(stdout, "  Microphone (L) : %s (muted=%v)\n", micSrc, muted)
+	fmt.Fprintf(stdout, "  Monitor    (R) : %s\n", sinkMon)
 
-	fmt.Println("\n[4] Local / LAN LLM servers (for minutes & action items)")
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	fmt.Fprintln(stdout, "\n[4] Local / LAN LLM servers (for minutes & action items)")
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	statuses := llm.ProbeEndpoints(ctx, cfg.LLMEndpoints)
+	statuses := llm.ProbeEndpoints(probeCtx, cfg.LLMEndpoints)
 	anyLLM := false
 	for _, st := range statuses {
 		if st.Reachable {
-			fmt.Printf("  [OK]   %-16s (%s) -> model: %s\n", st.Name, st.BaseURL, st.Model)
+			fmt.Fprintf(stdout, "  [OK]   %-16s (%s) -> model: %s\n", st.Name, st.BaseURL, st.Model)
 			anyLLM = true
 		} else {
-			fmt.Printf("  [WARN] %-16s (%s) -> unreachable (%s)\n", st.Name, st.BaseURL, st.Error)
+			fmt.Fprintf(stdout, "  [WARN] %-16s (%s) -> unreachable (%s)\n", st.Name, st.BaseURL, st.Error)
 		}
 	}
 	if !anyLLM {
-		fmt.Println("  Note: Without an active LLM server, 'acta' still saves the full transcript and you can run 'acta summarize <folder>' later.")
+		fmt.Fprintln(stdout, "  Note: Without an active LLM server, 'acta' still saves the full transcript and you can run 'acta summarize <folder>' later.")
 	}
 
 	if !allOK {
 		return fmt.Errorf("missing critical dependencies (check items marked [FAIL])")
 	}
-	fmt.Println("\nEverything is ready to run 100% locally.")
+	fmt.Fprintln(stdout, "\nEverything is ready to run 100% locally.")
 	return nil
 }
 
-func cmdDaemon(args []string) error {
+func cmdDaemon(ctx context.Context, _ []string, deps cliDeps) error {
 	cfg, err := config.Load("")
 	if err != nil {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	d := daemon.New(cfg)
-	return d.Run(ctx)
+	return deps.runDaemon(ctx, cfg)
 }
 
-func cmdStatus() error {
-	resp, err := daemon.SendIPC(daemon.IPCRequest{Action: "status"})
+func cmdStatus(stdout io.Writer, deps cliDeps) error {
+	resp, err := deps.sendIPC(daemon.IPCRequest{Action: "status"})
 	if err != nil {
 		return err
 	}
+	if !resp.OK {
+		return fmt.Errorf("%s", resp.Message)
+	}
+	if resp.Status == nil {
+		return fmt.Errorf("daemon returned empty status")
+	}
 	st := resp.Status
-	fmt.Printf("State      : %s (profile: %s)\n", st.State, st.Profile)
+	fmt.Fprintf(stdout, "State      : %s (profile: %s)\n", st.State, st.Profile)
 	if st.ActiveApp != "" {
-		fmt.Printf("Active app : %s\n", st.ActiveApp)
+		fmt.Fprintf(stdout, "Active app : %s\n", st.ActiveApp)
 	}
 	if st.PausedUntil != nil {
-		fmt.Printf("Paused     : until %s\n", st.PausedUntil.Format("15:04:05"))
+		fmt.Fprintf(stdout, "Paused     : until %s\n", st.PausedUntil.Format("15:04:05"))
 	}
 	if st.Telemetry != nil {
 		t := st.Telemetry
-		fmt.Printf("Mic signal : %.1f dBFS (voice=%v, dead=%ds)\n", t.MicDBFS, t.MicActive, t.MicDeadSec)
-		fmt.Printf("Call audio : %.1f dBFS (voice=%v, dead_air=%ds)\n", t.RemoteDBFS, t.RemoteActive, t.DeadAirSec)
-		fmt.Printf("Recorded   : %ds (alerts=%d)\n", t.ElapsedSec, t.AlertsFired)
+		fmt.Fprintf(stdout, "Mic signal : %.1f dBFS (voice=%v, dead=%ds)\n", t.MicDBFS, t.MicActive, t.MicDeadSec)
+		fmt.Fprintf(stdout, "Call audio : %.1f dBFS (voice=%v, dead_air=%ds)\n", t.RemoteDBFS, t.RemoteActive, t.DeadAirSec)
+		fmt.Fprintf(stdout, "Recorded   : %ds (alerts=%d)\n", t.ElapsedSec, t.AlertsFired)
 	}
 	if st.ProcessingJob != "" || st.QueuedJobs > 0 {
-		fmt.Printf("Queue      : processing=%q, pending=%d\n", st.ProcessingJob, st.QueuedJobs)
+		fmt.Fprintf(stdout, "Queue      : processing=%q, pending=%d\n", st.ProcessingJob, st.QueuedJobs)
 	}
-	fmt.Printf("Audio      : mic=%s (muted=%v) | sink=%s\n", st.DefaultSource, st.SourceMuted, st.DefaultSink)
+	fmt.Fprintf(stdout, "Audio      : mic=%s (muted=%v) | sink=%s\n", st.DefaultSource, st.SourceMuted, st.DefaultSink)
 	return nil
 }
 
-func cmdPause(args []string) error {
+func cmdPause(args []string, stdout io.Writer, deps cliDeps) error {
 	dur := ""
 	if len(args) > 0 {
 		dur = args[0]
 	}
-	resp, err := daemon.SendIPC(daemon.IPCRequest{Action: "pause", Duration: dur})
+	resp, err := deps.sendIPC(daemon.IPCRequest{Action: "pause", Duration: dur})
 	if err != nil {
 		return err
 	}
-	fmt.Println(resp.Message)
+	if !resp.OK {
+		return fmt.Errorf("%s", resp.Message)
+	}
+	fmt.Fprintln(stdout, resp.Message)
 	return nil
 }
 
-func cmdSimpleIPC(action string) error {
-	resp, err := daemon.SendIPC(daemon.IPCRequest{Action: action})
+func cmdSimpleIPC(action string, stdout io.Writer, deps cliDeps) error {
+	resp, err := deps.sendIPC(daemon.IPCRequest{Action: action})
 	if err != nil {
 		return err
 	}
-	fmt.Println(resp.Message)
+	if !resp.OK {
+		return fmt.Errorf("%s", resp.Message)
+	}
+	fmt.Fprintln(stdout, resp.Message)
 	return nil
 }
 
-func cmdImport(args []string) error {
-	var stereoSplit bool
-	var customName string
+func parseImportArgs(args []string) (inputFile string, customName string, stereoSplit bool, err error) {
 	var positional []string
+	endOfFlags := false
 
 	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--stereo-split", "-stereo-split":
-			stereoSplit = true
-		case "--name", "-name":
-			if i+1 >= len(args) {
-				return fmt.Errorf("--name requires a value")
-			}
-			i++
-			customName = args[i]
-		default:
-			if len(args[i]) > 7 && args[i][:7] == "--name=" {
-				customName = args[i][7:]
-			} else {
-				positional = append(positional, args[i])
+		arg := args[i]
+		if !endOfFlags {
+			switch {
+			case arg == "--":
+				endOfFlags = true
+				continue
+			case arg == "--stereo-split" || arg == "-stereo-split":
+				stereoSplit = true
+				continue
+			case arg == "--name" || arg == "-name":
+				if i+1 >= len(args) {
+					return "", "", false, fmt.Errorf("--name requires a value")
+				}
+				i++
+				if strings.TrimSpace(args[i]) == "" {
+					return "", "", false, fmt.Errorf("--name requires a non-empty value")
+				}
+				customName = args[i]
+				continue
+			case strings.HasPrefix(arg, "--name="):
+				val := strings.TrimPrefix(arg, "--name=")
+				if strings.TrimSpace(val) == "" {
+					return "", "", false, fmt.Errorf("--name requires a non-empty value")
+				}
+				customName = val
+				continue
+			case strings.HasPrefix(arg, "-name="):
+				val := strings.TrimPrefix(arg, "-name=")
+				if strings.TrimSpace(val) == "" {
+					return "", "", false, fmt.Errorf("--name requires a non-empty value")
+				}
+				customName = val
+				continue
+			case strings.HasPrefix(arg, "-") && arg != "-":
+				return "", "", false, fmt.Errorf("unknown flag %q", arg)
 			}
 		}
+		positional = append(positional, arg)
 	}
 
 	if len(positional) < 1 {
-		return fmt.Errorf("specify a file to import: acta import <file-path> [--stereo-split] [--name topic]")
+		return "", "", false, fmt.Errorf("specify a file to import: acta import <file-path> [--stereo-split] [--name topic]")
 	}
-	inputPath, err := filepath.Abs(positional[0])
+	return positional[0], customName, stereoSplit, nil
+}
+
+func cmdImport(ctx context.Context, args []string, stdout io.Writer, deps cliDeps) error {
+	fileArg, customName, stereoSplit, err := parseImportArgs(args)
+	if err != nil {
+		return err
+	}
+	inputPath, err := filepath.Abs(fileArg)
 	if err != nil {
 		return err
 	}
@@ -332,26 +409,22 @@ func cmdImport(args []string) error {
 		return err
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	worker := pipeline.NewWorker(cfg, notify.New(false))
-	outDir, err := worker.ProcessNow(ctx, pipeline.Job{
+	outDir, err := deps.processImport(ctx, cfg, pipeline.Job{
 		AudioPath:   inputPath,
 		AppName:     "import-" + filepath.Base(inputPath),
 		CustomName:  customName,
-		StartedAt:   time.Now(),
+		StartedAt:   deps.now(),
 		StereoSplit: stereoSplit,
 		DeleteSrc:   false,
 	})
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Output folder created: %s\n", outDir)
+	fmt.Fprintf(stdout, "Output folder created: %s\n", outDir)
 	return nil
 }
 
-func cmdSummarize(args []string) error {
+func cmdSummarize(ctx context.Context, args []string, stdout io.Writer, deps cliDeps) error {
 	if len(args) < 1 {
 		return fmt.Errorf("specify the session folder: acta summarize <folder>")
 	}
@@ -363,12 +436,10 @@ func cmdSummarize(args []string) error {
 	if err != nil {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
-	if err := pipeline.SummarizeFolder(ctx, cfg, folder); err != nil {
+	if err := deps.summarizeFolder(ctx, cfg, folder); err != nil {
 		return err
 	}
-	fmt.Printf("Meeting minutes updated in: %s\n", folder)
+	fmt.Fprintf(stdout, "Meeting minutes updated in: %s\n", folder)
 	return nil
 }

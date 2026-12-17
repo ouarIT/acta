@@ -59,13 +59,12 @@ func (w *Worker) Start(ctx context.Context) {
 				return
 			case job := <-w.queue:
 				w.setProcessing(filepath.Base(job.AudioPath), -1)
-				folder, err := w.ProcessNow(ctx, job)
+				res, err := w.processNow(ctx, job)
 				if err != nil {
 					log.Printf("[pipeline] failed to process %s: %v", job.AudioPath, err)
 					w.notifier.Warn("pipeline-err", "Failed to process meeting", err.Error(), 0)
 				} else {
-					log.Printf("[pipeline] minutes ready in %s", folder)
-					w.notifier.Done("Meeting minutes ready", "Saved to "+folder)
+					w.reportCompletion(res)
 				}
 				w.setProcessing("", 0)
 			}
@@ -122,23 +121,43 @@ func resolveDocNames(lang string) docNames {
 	}
 }
 
+type processResult struct {
+	folder           string
+	minutesGenerated bool
+}
+
+func (w *Worker) reportCompletion(res processResult) {
+	if res.minutesGenerated {
+		log.Printf("[pipeline] minutes ready in %s", res.folder)
+		w.notifier.Done("Meeting minutes ready", "Saved to "+res.folder)
+		return
+	}
+	log.Printf("[pipeline] transcript ready in %s (minutes pending: no local LLM responded)", res.folder)
+	w.notifier.Done("Transcript ready", "Saved to "+res.folder)
+}
+
 // ProcessNow runs ASR -> LLM -> Markdown folder generation synchronously.
 func (w *Worker) ProcessNow(ctx context.Context, job Job) (string, error) {
+	res, err := w.processNow(ctx, job)
+	return res.folder, err
+}
+
+func (w *Worker) processNow(ctx context.Context, job Job) (processResult, error) {
 	if job.StartedAt.IsZero() {
 		job.StartedAt = time.Now()
 	}
 	log.Printf("[pipeline] transcribing %s (stereo_split=%v)...", job.AudioPath, job.StereoSplit)
 	asrRes, err := asr.Transcribe(ctx, w.cfg, job.AudioPath, job.StereoSplit)
 	if err != nil {
-		return "", err
+		return processResult{}, err
 	}
 	transcriptBody := asrRes.RenderMarkdown()
 	if strings.TrimSpace(transcriptBody) == "" {
-		return "", fmt.Errorf("transcript is empty (no detectable speech)")
+		return processResult{}, fmt.Errorf("transcript is empty (no detectable speech)")
 	}
 
 	resolvedLang := w.cfg.ResolveSummaryLanguage(asrRes.Language)
-	log.Printf("[pipeline] transcript ready (%d segments in %s, lang=%s). Generating local minutes...",
+	log.Printf("[pipeline] transcript ready (%d segments in %s, lang=%s). Attempting local LLM minutes summary...",
 		len(asrRes.Segments), asrRes.Elapsed.Round(time.Millisecond), resolvedLang)
 
 	sum, llmErr := llm.SummarizeWithLanguage(ctx, w.cfg, transcriptBody, resolvedLang)
@@ -163,24 +182,24 @@ func (w *Worker) ProcessNow(ctx context.Context, job Job) (string, error) {
 	folderName := fmt.Sprintf("%s_%s", job.StartedAt.Format("2006-01-02_15-04"), slug)
 	outDir := filepath.Join(w.cfg.OutputDir, folderName)
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		return "", fmt.Errorf("failed to create output directory %s: %w", outDir, err)
+		return processResult{}, fmt.Errorf("failed to create output directory %s: %w", outDir, err)
 	}
 
 	transcriptDoc := renderTranscriptFile(job, asrRes, transcriptBody, names)
 	if err := os.WriteFile(filepath.Join(outDir, names.transcript), []byte(transcriptDoc), 0o644); err != nil {
-		return "", err
+		return processResult{}, err
 	}
 
 	readmeDoc := renderReadmeFile(job, asrRes, sum, llmErr, w.cfg, names)
 	if err := os.WriteFile(filepath.Join(outDir, "README.md"), []byte(readmeDoc), 0o644); err != nil {
-		return "", err
+		return processResult{}, err
 	}
 
 	// Only write minutes.md / acuerdos.md when an LLM generated a real summary (no empty placeholder file).
 	if sum != nil {
 		minutesDoc := renderMinutesFile(job, sum, nil, names)
 		if err := os.WriteFile(filepath.Join(outDir, names.minutes), []byte(minutesDoc), 0o644); err != nil {
-			return "", err
+			return processResult{}, err
 		}
 	}
 
@@ -202,7 +221,7 @@ func (w *Worker) ProcessNow(ctx context.Context, job Job) (string, error) {
 		}
 	}
 
-	return outDir, nil
+	return processResult{folder: outDir, minutesGenerated: sum != nil}, nil
 }
 
 // SummarizeFolder re-runs local LLM summarization on an already-transcribed folder.

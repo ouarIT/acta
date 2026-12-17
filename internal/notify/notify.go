@@ -12,6 +12,10 @@ import (
 // Notifier sends rate-limited desktop notifications via notify-send.
 type Notifier struct {
 	enabled  bool
+	now      func() time.Time
+	lookPath func(string) (string, error)
+	runner   func(path string, args ...string) error
+
 	mu       sync.Mutex
 	lastSent map[string]time.Time
 }
@@ -19,8 +23,22 @@ type Notifier struct {
 func New(enabled bool) *Notifier {
 	return &Notifier{
 		enabled:  enabled,
+		now:      time.Now,
+		lookPath: exec.LookPath,
+		runner:   defaultRunner,
 		lastSent: make(map[string]time.Time),
 	}
+}
+
+func defaultRunner(path string, args ...string) error {
+	cmd := exec.Command(path, args...)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
 }
 
 // Send dispatches a notification unless the same key was sent within cooldown.
@@ -29,16 +47,17 @@ func (n *Notifier) Send(key, urgency, icon, title, body string, cooldown time.Du
 		return
 	}
 	if key != "" && cooldown > 0 {
+		now := n.now()
 		n.mu.Lock()
-		if prev, ok := n.lastSent[key]; ok && time.Since(prev) < cooldown {
+		if prev, ok := n.lastSent[key]; ok && now.Sub(prev) < cooldown {
 			n.mu.Unlock()
 			return
 		}
-		n.lastSent[key] = time.Now()
+		n.lastSent[key] = now
 		n.mu.Unlock()
 	}
 
-	path, err := exec.LookPath("notify-send")
+	path, err := n.lookPath("notify-send")
 	if err != nil {
 		return
 	}
@@ -49,13 +68,8 @@ func (n *Notifier) Send(key, urgency, icon, title, body string, cooldown time.Du
 	if icon != "" {
 		args = append(args, "--icon="+icon)
 	}
-	args = append(args, title, body)
-	cmd := exec.Command(path, args...)
-	if err := cmd.Start(); err == nil {
-		go func() {
-			_ = cmd.Wait()
-		}()
-	}
+	args = append(args, "--", title, body)
+	_ = n.runner(path, args...)
 }
 
 func (n *Notifier) Info(key, title, body string, cooldown time.Duration) {
