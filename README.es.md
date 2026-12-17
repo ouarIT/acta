@@ -23,7 +23,7 @@
   - Descarte automático de sesiones cortas (`<60s`).
   - Re-enlace automático al cambiar de audífonos Bluetooth o USB en medio de una llamada.
 - **Monitor de señal en tiempo real:** calcula niveles RMS/dBFS por canal y emite alertas de escritorio ante micrófono muteado/cero digital, ausencia inicial de audio remoto, asimetría prolongada o inactividad total (auto-cierre).
-- **Procesamiento post-sesión en cola secuencial:** durante la llamada apenas consume ~15 MB de RAM; al finalizar transcribe offline con **Cohere Transcribe 2 / Nano** (mediante `CrispASR`) y genera `README.md`, `minutes.md` y `transcript.md` (o `acuerdos.md` y `transcripcion.md` en español con `--lang es`) usando cualquier servidor LLM local compatible con OpenAI (**Ollama**, **vLLM** o `llama-server`).
+- **Procesamiento post-sesión en cola secuencial:** durante la llamada apenas consume ~15 MB de RAM; al finalizar transcribe offline con **Cohere Transcribe 2 / Nano** (mediante `CrispASR`) para generar `transcript.md` (o `transcripcion.md` con `--lang es`) completo y con marcas de tiempo. Opcionalmente (**beta**), si tienes un servidor LLM local compatible con OpenAI (**Ollama**, **vLLM** o `llama-server`), también genera `README.md` y `minutes.md` (`acuerdos.md`).
 - **Soporte bilingüe (inglés principal, español secundario):** predeterminado en inglés, con perfil integrado en español (`--lang es`) para ASR, etiquetas de hablantes, prompts de resumen y archivos Markdown.
 
 ---
@@ -34,7 +34,7 @@
 - **FFmpeg** (`ffmpeg` y `ffprobe` con soporte `libopus` y `pulse`)
 - **Notificaciones de escritorio** (`notify-send`, recomendado; activado por defecto para avisar al iniciar cualquier grabación automática)
 - **Motor ASR local:** [CrispASR](https://github.com/CrispStrobe/CrispASR) (librería de sistema `libvulkan.so.1` / `vulkan-loader`) + pesos GGUF de [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) o [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
-- **LLM local (opcional para minutas):** [Ollama](https://ollama.com/), [vLLM](https://github.com/vllm-project/vllm) o cualquier servidor local `/v1/chat/completions`. Si no hay LLM activo al colgar, `acta` conserva la transcripción íntegra y permite resumirla después con `acta summarize`.
+- **LLM local (opcional, beta — para minutas automáticas):** [Ollama](https://ollama.com/), [vLLM](https://github.com/vllm-project/vllm) o cualquier servidor local `/v1/chat/completions`. Si no hay LLM activo al colgar, `acta` guarda la transcripción íntegra en Markdown (lista para usarla en el chat/LLM que prefieras o resumirla después con `acta summarize`).
 
 ---
 

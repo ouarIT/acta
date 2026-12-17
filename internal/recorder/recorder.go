@@ -69,8 +69,8 @@ func (s *Session) startSegment() error {
 
 	args := []string{
 		"-hide_banner", "-loglevel", "error", "-y",
-		"-f", "pulse", "-thread_queue_size", "512", "-i", micSrc,
-		"-f", "pulse", "-thread_queue_size", "512", "-i", sinkMon,
+		"-f", "pulse", "-i", micSrc,
+		"-f", "pulse", "-i", sinkMon,
 		"-filter_complex", filter,
 		"-map", "[st_file]", "-c:a", "libopus", "-b:a", "48k", "-ar", "48000", segPath,
 		"-map", "[st_pcm]", "-f", "s16le", "-ac", "2", "-ar", "16000", "pipe:1",

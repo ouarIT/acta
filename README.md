@@ -23,7 +23,7 @@
   - Automatic discard of short aborted sessions (`<60s`).
   - Automatic relinking when switching Bluetooth or USB headsets mid-call.
 - **Real-time signal telemetry:** computes per-channel RMS/dBFS levels in memory and fires desktop alerts on muted/dead microphone, silent remote channel at start, prolonged channel asymmetry, or extended dead air (auto-stop).
-- **Decoupled sequential post-processing:** uses ~15 MB RAM while recording; once the call ends, transcribes offline with **Cohere Transcribe 2 / Nano** (via `CrispASR`) and generates `README.md`, `minutes.md`, and `transcript.md` (or Spanish `acuerdos.md` and `transcripcion.md` with `--lang es`) using any local OpenAI-compatible LLM server (**Ollama**, **vLLM**, or `llama-server`).
+- **Decoupled sequential post-processing:** uses ~15 MB RAM while recording; once the call ends, transcribes offline with **Cohere Transcribe 2 / Nano** (via `CrispASR`) to produce a full timestamped `transcript.md` (or `transcripcion.md` with `--lang es`). Optionally (**beta**), if a local OpenAI-compatible LLM server (**Ollama**, **vLLM**, or `llama-server`) is running, it also generates `README.md` and `minutes.md` (`acuerdos.md`).
 - **Bilingual defaults (English primary, Spanish secondary):** English by default, with built-in Spanish preset (`--lang es`) for ASR, speaker labels, LLM summary prompts, and Markdown output.
 
 ---
@@ -34,7 +34,7 @@
 - **FFmpeg** (`ffmpeg` and `ffprobe` with `libopus` and `pulse` support)
 - **Desktop notifications** (`notify-send`, recommended; enabled by default to alert whenever automatic recording starts)
 - **Local ASR engine:** [CrispASR](https://github.com/CrispStrobe/CrispASR) (`libvulkan.so.1` / `vulkan-loader` runtime library) + GGUF weights for [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) or [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
-- **Local LLM (optional for minutes):** [Ollama](https://ollama.com/), [vLLM](https://github.com/vllm-project/vllm), or any local `/v1/chat/completions` server. If no LLM is reachable when a call ends, `acta` still saves the complete transcript and lets you generate minutes later with `acta summarize`.
+- **Local LLM (optional, beta — for automated minutes):** [Ollama](https://ollama.com/), [vLLM](https://github.com/vllm-project/vllm), or any local `/v1/chat/completions` server. If no LLM is reachable when a call ends, `acta` still saves the complete Markdown transcript (ready to feed into your preferred chat/LLM tool, or summarize later with `acta summarize`).
 
 ---
 
