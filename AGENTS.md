@@ -1,39 +1,41 @@
-# AGENTS.md — Guía de arquitectura y objetivos para `acta`
+# AGENTS.md — Architecture & Contribution Guide for `acta`
 
-> ***Acta, non verba*** — *Hechos, no palabras.*
+> ***Acta, non verba*** — *Deeds, not words.*
 
-Este archivo define los objetivos, principios de diseño y reglas de contribución para agentes de código y colaboradores humanos que trabajen en **`acta`**.
-
----
-
-## 1. Propósito del proyecto
-
-**`acta`** es un proyecto personal e independiente de software libre (**GPL-3.0-or-later**) que provee un binario único y ligero en Go para sistemas Linux con **PipeWire**. Su objetivo es capturar exclusivamente audio de llamadas o reuniones, vigilar la salud de la señal en tiempo real y producir transcripciones y actas estructuradas en Markdown **100% en local**, sin bots invasivos y sin depender de servicios en la nube.
+This file defines the goals, design principles, and contribution rules for coding agents and human contributors working on **`acta`**.
 
 ---
 
-## 2. Objetivos técnicos
+## 1. Project Purpose
 
-1. **Binario único y sin dependencias externas en Go:**
-   - Utilizar exclusivamente la librería estándar de Go (`CGO_ENABLED=0`) para generar un ejecutable portable entre distribuciones Linux `x86_64`.
-   - Mantener un consumo mínimo de memoria y CPU en reposo cuando opera como servicio de usuario (`systemd --user`).
-2. **Captura reactiva y estrictamente solo-audio:**
-   - Detectar sesiones activas escuchando eventos de PipeWire (`pw-dump -m`) sin *polling* innecesario ni falsos positivos ante reproducción pasiva de multimedia.
-   - Grabar exclusivamente audio en estéreo con canales separados (Izquierdo = micrófono local; Derecho = monitor de audio remoto), evitando captura de pantalla o video.
-   - Soportar ventana de *debounce* inicial, ventana de gracia por reconexión, descarte automático de sesiones demasiado breves y re-enlace automático ante cambios de dispositivo de audio.
-3. **Telemetría activa de pérdida de señal:**
-   - Analizar en memoria los niveles RMS/dBFS de ambos canales y notificar al escritorio ante: silencio digital/mute del micrófono, ausencia inicial de señal remota, asimetría prolongada entre canales o inactividad total prolongada (auto-cierre).
-4. **Procesamiento post-sesión desacoplado y 100% local:**
-   - Ejecutar transcripción y resumen de forma secuencial una vez finalizada la captura, priorizando motores open source externos (ASR vía CLI con modelos locales cuantizados y LLM vía API HTTP compatible con OpenAI).
-   - Degradar con elegancia si no hay servidor LLM disponible: guardar siempre la transcripción completa y permitir generar el acta posteriormente.
-5. **Portabilidad por perfiles de configuración:**
-   - Soportar perfiles diferenciados (ej. `desktop` con aceleración GPU Vulkan y `laptop` ligero en CPU/iGPU) almacenados fuera del repositorio en rutas estándar XDG (`~/.config/acta/`).
+**`acta`** is an independent personal free-software project (**GPL-3.0-or-later**) providing a lightweight, single-binary Go daemon and CLI for Linux systems running **PipeWire**. Its goal is to capture audio-only calls or meetings, monitor signal health in real time, and produce transcripts and structured Markdown meeting minutes **100% locally**, without intrusive bots or cloud dependencies.
 
 ---
 
-## 3. Reglas estrictas de higiene, privacidad y licencia
+## 2. Technical Goals
 
-- **Licencia obligatoria:** Todo archivo fuente nuevo debe incluir encabezado SPDX `GPL-3.0-or-later` y mantenerse compatible con GNU GPL v3.0+. No incrustar binarios ni pesos de modelos de terceros en el repositorio.
-- **Cero datos personales o de entornos concretos:** Nunca incluir en código, pruebas, comentarios ni documentación: nombres de clientes u organizaciones, nombres de sistemas internos, direcciones IP privadas, nombres de host, rutas absolutas de usuario ni archivos de audio o transcripciones reales.
-- **Compilación limpia:** Compilar siempre con `CGO_ENABLED=0` y `-trimpath` para no incrustar rutas locales del equipo en el binario.
-- **Verificación antes de cada commit:** Ejecutar la batería de pruebas (`go test ./...`) y revisar que no existan binarios compilados, audios temporales ni cadenas sensibles en el árbol de trabajo.
+1. **Single binary with zero external Go dependencies:**
+   - Use exclusively the Go standard library (`CGO_ENABLED=0`) to produce a portable executable across `x86_64` Linux distributions.
+   - Maintain minimal idle memory and CPU usage when running as a user service (`systemd --user`).
+2. **Reactive, strictly audio-only capture:**
+   - Detect active call sessions by listening to PipeWire events (`pw-dump -m`) without unnecessary polling or false positives from passive media playback.
+   - Record audio-only stereo with split channels (Left = local microphone; Right = remote call audio monitor), avoiding screen or video capture.
+   - Support an initial debounce window, reconnect grace window, automatic discard of overly brief sessions, and automatic relinking on audio device hot-swaps.
+3. **Active signal-loss telemetry:**
+   - Analyze RMS/dBFS levels for both channels in memory and send desktop notifications on muted/digital-zero microphone, missing initial remote audio, prolonged channel asymmetry, or extended total inactivity (auto-stop).
+4. **Decoupled, 100% local post-session processing:**
+   - Run transcription and summarization sequentially after capture ends, prioritizing local open-source engines (CLI ASR with local quantized models and OpenAI-compatible HTTP LLM APIs).
+   - Degrade gracefully when no LLM server is reachable: always save the full transcript and allow generating minutes later.
+5. **Portable configuration profiles & language support:**
+   - Support distinct hardware profiles (e.g., `desktop` with Vulkan GPU acceleration and lightweight `laptop` for CPU/iGPU) stored outside the repository under standard XDG paths (`~/.config/acta/`).
+   - Keep **English** as the primary language for code, CLI output, logs, and documentation (`README.md`, `CHANGELOG.md`, `AGENTS.md`), with **Spanish** maintained as a secondary language (`README.es.md` and `--lang es` preset for ASR, prompts, and generated minutes).
+
+---
+
+## 3. Strict Hygiene, Privacy, Licensing & Release Rules
+
+- **Mandatory license header:** Every new source file must include an SPDX `GPL-3.0-or-later` header and remain compatible with GNU GPL v3.0+. Never commit third-party binaries or model weights into the repository.
+- **Zero personal or environment-specific data:** Never include client or organization names, internal system names, private IP addresses, hostnames, absolute user home paths, or real audio/transcript files in code, tests, comments, or documentation.
+- **Clean builds:** Always compile with `CGO_ENABLED=0` and `-trimpath` so local machine paths are never embedded in binaries.
+- **Changelog & SemVer:** Follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) (`Added`, `Changed`, `Fixed`, `Removed`) under `[Unreleased]` in `CHANGELOG.md`, using Semantic Versioning (`0.x` while CLI/config remain pre-1.0) and Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`).
+- **Pre-commit verification:** Run the test suite (`go test ./...`) and confirm there are no compiled binaries, temporary audio files, or sensitive strings in the working tree.

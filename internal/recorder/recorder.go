@@ -93,7 +93,7 @@ func (s *Session) startSegment() error {
 	}
 
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("error iniciando ffmpeg: %w", err)
+		return fmt.Errorf("failed to start ffmpeg: %w", err)
 	}
 
 	doneCh := make(chan struct{})
@@ -133,7 +133,7 @@ func (s *Session) startSegment() error {
 		_ = cmd.Wait()
 	}()
 
-	log.Printf("[recorder] segmento %03d iniciado (L=%s | R=%s)", segIdx, micSrc, sinkMon)
+	log.Printf("[recorder] segment %03d started (L=%s | R=%s)", segIdx, micSrc, sinkMon)
 	return nil
 }
 
@@ -146,7 +146,7 @@ func (s *Session) RotateIfDevicesChanged() (bool, error) {
 	if same {
 		return false, nil
 	}
-	log.Printf("[recorder] cambio de dispositivo detectado -> re-enlazando (L=%s | R=%s)", micSrc, sinkMon)
+	log.Printf("[recorder] audio device change detected -> relinking (L=%s | R=%s)", micSrc, sinkMon)
 	s.stopCurrentSegment()
 	if err := s.startSegment(); err != nil {
 		return true, err
@@ -218,7 +218,7 @@ func (s *Session) Finish() (string, time.Duration, error) {
 	}
 	if len(valid) == 0 {
 		_ = os.RemoveAll(s.workDir)
-		return "", elapsed, fmt.Errorf("no se grabó ningún segmento de audio válido")
+		return "", elapsed, fmt.Errorf("no valid audio segments were recorded")
 	}
 
 	finalPath := filepath.Join(os.TempDir(), fmt.Sprintf("acta-session-%d.opus", time.Now().UnixNano()))
@@ -246,7 +246,7 @@ func (s *Session) Finish() (string, time.Duration, error) {
 	out, err := cmd.CombinedOutput()
 	_ = os.RemoveAll(s.workDir)
 	if err != nil {
-		return "", elapsed, fmt.Errorf("error concatenando segmentos (%w): %s", err, string(out))
+		return "", elapsed, fmt.Errorf("failed to concatenate segments (%w): %s", err, string(out))
 	}
 	return finalPath, elapsed, nil
 }

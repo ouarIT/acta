@@ -1,60 +1,71 @@
 # acta
 
-> ***Acta, non verba*** — *Hechos, no palabras.*
+**English** | [Español](README.es.md)
+
+> ***Acta, non verba*** — *Deeds, not words.*
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3%2B-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 
-**`acta`** es un binario único y ligero escrito en Go (sin dependencias externas) para Linux con **PipeWire** que convierte llamadas de videoconferencia (navegador, Teams, Google Meet, Zoom, Slack) en transcripciones y actas de acuerdos en Markdown **100% locales y privadas**, sin bots invasivos y sin enviar audio ni texto a la nube.
+**`acta`** is a lightweight, single-binary Go daemon and CLI (zero external Go dependencies) for Linux with **PipeWire**. It automatically captures audio-only video calls (browsers, Teams, Google Meet, Zoom, Slack) and turns them into timestamped transcripts and structured Markdown meeting minutes **100% locally and privately** — no intrusive meeting bots, no screen capture, and no cloud uploads.
+
+> [!IMPORTANT]
+> **Automatic Recording & Consent Notice:** `acta` runs as a background daemon that records call audio automatically. **You are solely responsible** for informing participants and complying with applicable privacy, wiretapping, and recording-consent laws (including two-party / all-party consent jurisdictions) and workplace policies before recording any conversation. Desktop recording notifications are **enabled by default** (`notifications_enabled: true`) so you are alerted whenever recording starts; use `acta pause [duration]` to pause automatic capture at any time.
 
 ---
 
-## Características principales
+## Key Features
 
-- **Detección 100% automática en PipeWire:** observa eventos del grafo de audio (`pw-dump -m`) y comienza a grabar cuando una aplicación permitida activa micrófono + audio (ignorando reproducción pasiva de música o video).
-- **Solo audio con separación de canales:** graba en `.opus` estéreo compacto (**Izquierdo** = tu micrófono, **Derecho** = audio remoto de la llamada), obteniendo atribución clara entre tus intervenciones y las de tus interlocutores sin capturar pantalla ni requerir diarización pesada.
-- **Resiliencia ante cortes y falsos positivos:**
-  - *Debounce* de inicio (`5s`) para filtrar comprobaciones breves de permisos.
-  - Ventana de gracia de reconexión (`45s`) para mantener una sola sesión si recargas la pestaña.
-  - Descarte automático de sesiones cortas (`<60s`).
-  - Re-enlace automático al cambiar de audífonos Bluetooth o USB en medio de una llamada.
-- **Monitor de señal en tiempo real:** calcula niveles RMS/dBFS por canal y emite alertas de escritorio ante micrófono muteado/cero digital, ausencia inicial de audio remoto, asimetría prolongada o inactividad total (auto-cierre).
-- **Procesamiento post-sesión en cola secuencial:** durante la llamada apenas consume ~15 MB de RAM; al finalizar transcribe offline con **Cohere Transcribe 2 / Nano** (mediante `CrispASR`) y genera `README.md`, `acuerdos.md` y `transcripcion.md` usando cualquier servidor LLM local compatible con OpenAI (**Ollama**, **vLLM** o `llama-server`).
-
----
-
-## Requisitos del sistema (Linux)
-
-- **PipeWire** (`pw-dump`, `pipewire-pulse` / `pactl`, opcionalmente `wpctl`)
-- **FFmpeg** (`ffmpeg` y `ffprobe` con soporte `libopus` y `pulse`)
-- **Notificaciones de escritorio** (`notify-send`, opcional)
-- **Motor ASR local:** [CrispASR](https://github.com/CrispStrobe/CrispASR) + pesos GGUF de [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) o [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
-- **LLM local (opcional para minutas):** [Ollama](https://ollama.com/), [vLLM](https://github.com/vllm-project/vllm) o cualquier servidor local `/v1/chat/completions`. Si no hay LLM activo al colgar, `acta` conserva la transcripción íntegra y permite resumirla después con `acta summarize`.
+- **100% automatic PipeWire detection:** watches audio graph events (`pw-dump -m`) and starts recording when an allowed app activates both microphone and audio playback (ignoring passive music or video playback).
+- **Audio-only with stereo channel separation:** records compact stereo `.opus` (**Left** = your microphone, **Right** = remote call audio), providing clean attribution between you and remote participants without video capture or heavy diarization.
+- **Resilient against drops and false positives:**
+  - Start debounce (`5s`) to ignore brief browser microphone permission checks.
+  - Reconnect grace window (`45s`) to keep a single session across tab refreshes or brief disconnects.
+  - Automatic discard of short aborted sessions (`<60s`).
+  - Automatic relinking when switching Bluetooth or USB headsets mid-call.
+- **Real-time signal telemetry:** computes per-channel RMS/dBFS levels in memory and fires desktop alerts on muted/dead microphone, silent remote channel at start, prolonged channel asymmetry, or extended dead air (auto-stop).
+- **Decoupled sequential post-processing:** uses ~15 MB RAM while recording; once the call ends, transcribes offline with **Cohere Transcribe 2 / Nano** (via `CrispASR`) and generates `README.md`, `minutes.md`, and `transcript.md` (or Spanish `acuerdos.md` and `transcripcion.md` with `--lang es`) using any local OpenAI-compatible LLM server (**Ollama**, **vLLM**, or `llama-server`).
+- **Bilingual defaults (English primary, Spanish secondary):** English by default, with built-in Spanish preset (`--lang es`) for ASR, speaker labels, LLM summary prompts, and Markdown output.
 
 ---
 
-## Instalación rápida
+## System Requirements (Linux)
 
-### Script automatizado
+- **PipeWire** (`pw-dump`, `pipewire-pulse` / `pactl`, optionally `wpctl`)
+- **FFmpeg** (`ffmpeg` and `ffprobe` with `libopus` and `pulse` support)
+- **Desktop notifications** (`notify-send`, recommended; enabled by default to alert whenever automatic recording starts)
+- **Local ASR engine:** [CrispASR](https://github.com/CrispStrobe/CrispASR) (`libvulkan.so.1` / `vulkan-loader` runtime library) + GGUF weights for [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) or [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
+- **Local LLM (optional for minutes):** [Ollama](https://ollama.com/), [vLLM](https://github.com/vllm-project/vllm), or any local `/v1/chat/completions` server. If no LLM is reachable when a call ends, `acta` still saves the complete transcript and lets you generate minutes later with `acta summarize`.
+
+---
+
+## Quick Installation
+
+### Automated installer (`Linux x86_64`, no root required)
+
+`deploy/install.sh` installs strictly inside `$HOME`, pins exact release versions and commit revisions, and verifies SHA-256 checksums for every download (without `curl | sh` or `sudo`):
 
 ```bash
 chmod +x deploy/install.sh
 
-# Perfil ligero para laptops (Cohere Transcribe 2 Nano 450M + Ollama local)
+# Lightweight laptop profile (Cohere Transcribe 2 Nano 450M + local Ollama, English)
 ./deploy/install.sh --profile laptop
 
-# Perfil para equipos con GPU discreta (Cohere Transcribe 2 2B + Vulkan)
+# Discrete GPU desktop profile (Cohere Transcribe 2 2B + Vulkan, English)
 ./deploy/install.sh --profile desktop
+
+# Optional: initialize with Spanish ASR, labels, and Markdown templates
+./deploy/install.sh --profile laptop --lang es
 ```
 
-### Compilación manual (Go 1.24+)
+### Manual build (Go 1.24+)
 
 ```bash
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/acta ./cmd/acta
-acta init --profile desktop   # o --profile laptop
+CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o ~/.local/bin/acta ./cmd/acta
+acta init --profile desktop            # or --profile laptop [--lang es]
 acta doctor
 ```
 
-Para habilitar el servicio automático de usuario:
+To enable the `systemd --user` background service:
 
 ```bash
 mkdir -p ~/.config/systemd/user
@@ -65,49 +76,63 @@ systemctl --user enable --now acta.service
 
 ---
 
-## Comandos
+## Commands
 
-| Comando | Descripción |
+| Command | Description |
 |---|---|
-| `acta init [--profile desktop\|laptop]` | Crea `~/.config/acta/config.json`. |
-| `acta doctor` | Valida PipeWire, FFmpeg, CrispASR, modelo GGUF y endpoints LLM. |
-| `acta daemon` | Inicia el demonio automático (gestionado por `systemd --user`). |
-| `acta status` | Muestra estado actual, niveles dBFS de Mic/Remoto y cola de trabajo. |
-| `acta pause [duración]` | Pausa temporalmente la grabación automática (ej. `acta pause 30m`). |
-| `acta resume` | Reanuda la vigilancia automática. |
-| `acta stop` | Detiene manualmente la grabación actual y la procesa de inmediato. |
-| `acta import <archivo> [--stereo-split] [--name tema]` | Transcribe y resume un archivo existente (`.mp4`, `.opus`, `.wav`, `.mp3`). |
-| `acta summarize <carpeta>` | Genera o regenera `README.md` y `acuerdos.md` en una carpeta existente. |
+| `acta init [--profile desktop\|laptop] [--lang en\|es] [--force]` | Create `~/.config/acta/config.json`. |
+| `acta doctor` | Verify PipeWire, FFmpeg, CrispASR, GGUF model, and LLM endpoints. |
+| `acta daemon` | Run the automatic background daemon (managed by `systemd --user`). |
+| `acta status` | Show current daemon state, Mic/Remote dBFS levels, and processing queue. |
+| `acta pause [duration]` | Temporarily pause automatic recording (e.g., `acta pause 30m`). |
+| `acta resume` | Resume automatic call monitoring. |
+| `acta stop` | Manually stop the active recording and process it immediately. |
+| `acta import <file> [--stereo-split] [--name topic]` | Transcribe and summarize an existing file (`.mp4`, `.opus`, `.wav`, `.mp3`). |
+| `acta summarize <folder>` | Generate or regenerate `README.md` and minutes in an existing folder. |
+| `acta version` | Print version and license information. |
 
 ---
 
-## Configuración personal
+## Personal Configuration
 
-La configuración reside fuera del repositorio en `~/.config/acta/config.json`. Ahí puedes ajustar:
+Configuration lives outside the repository at `~/.config/acta/config.json`. Key settings include:
 
-- `speaker_self` y `speaker_remote`: etiquetas de hablantes para canales Izquierdo/Derecho.
-- `keep_audio`: `true` conserva el `.opus` comprimido en `audio/`; `false` lo elimina tras guardar los Markdown.
-- `output_dir`: directorio destino (por defecto `$XDG_DOCUMENTS_DIR/acta`).
-- `llm_endpoints`: lista ordenada de servidores OpenAI-compatibles (locales o en tu propia red LAN privada).
-
----
-
-## Aviso de uso responsable
-
-`acta` es una herramienta personal de productividad y privacidad local. Cada usuario es exclusivamente responsable de cumplir las leyes aplicables sobre privacidad, consentimiento de grabación de audio y políticas de su entorno antes de grabar conversaciones.
+- `asr_language` and `summary_language`: ISO-639-1 language codes (`"en"` by default; `"es"` switches ASR, prompts, and generated Markdown files to Spanish).
+- `speaker_self` and `speaker_remote`: speaker labels for Left/Right channels (`"Me"` / `"Participants"` by default).
+- `notifications_enabled`: `true` by default — displays desktop notifications whenever automatic recording starts/stops or signal issues occur.
+- `keep_audio`: `true` retains the compressed `.opus` recording in `audio/`; `false` deletes it after saving Markdown files.
+- `output_dir`: target directory (defaults to `$XDG_DOCUMENTS_DIR/acta`).
+- `llm_endpoints`: ordered list of local or private-LAN OpenAI-compatible servers.
 
 ---
 
-## Licencia y componentes de terceros
+## Changelog & Versioning
 
-Distribuido bajo la licencia **GNU General Public License v3.0 o posterior (`GPL-3.0-or-later`)**. Consulta [LICENSE](LICENSE) para el texto íntegro.
+`acta` follows [Semantic Versioning](https://semver.org/) and [Keep a Changelog](CHANGELOG.md). While on `0.x` releases, CLI options and configuration fields may evolve before `1.0.0`.
 
-Este repositorio no redistribuye binarios ni pesos de modelos de terceros; el instalador y la ejecución utilizan herramientas independientes bajo sus propias licencias:
+---
 
-| Componente externo | Licencia | Fuente |
+## Recording Consent & Responsible Use
+
+`acta` is a personal local-privacy and productivity tool that automatically records call audio when running in daemon mode.
+
+- **Consent & legal compliance:** Each user is solely responsible for notifying call participants and obtaining any consent required by applicable local/national recording, wiretapping, and privacy laws (including two-party / all-party consent jurisdictions) as well as organizational policies before recording conversations.
+- **Default recording notification:** By default (`notifications_enabled: true`), `acta` sends a desktop notification whenever automatic recording starts or stops so capture never happens silently without your awareness.
+- **Quick opt-out:** Run `acta pause` (or `acta pause 30m`) before sensitive or private calls to temporarily disable automatic recording, or `acta stop` to end an active recording immediately.
+
+---
+
+## License & Third-Party Components
+
+Distributed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [LICENSE](LICENSE) for the full verbatim text of the GNU GPL v3.0.
+
+This repository does not redistribute third-party binaries or model weights; installation and runtime invoke independent external components under their own licenses:
+
+| External Component | License | Source |
 |---|---|---|
 | **CrispASR** | MIT | [CrispStrobe/CrispASR](https://github.com/CrispStrobe/CrispASR) |
-| **Cohere Transcribe 2 / Nano** | Apache-2.0 | [CohereLabs](https://huggingface.co/CohereLabs) / GGUF por [cstr](https://huggingface.co/cstr) |
-| **PipeWire** y **FFmpeg** | MIT / LGPL / GPL (invocados como subprocesos del sistema) | Paquetes del sistema Linux |
+| **Cohere Transcribe 2 / Nano** (base models) | Apache-2.0 | [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) / [cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) |
+| **Cohere Transcribe 2 / Nano GGUF** (quantized weights) | Apache-2.0 | [cstr/cohere-transcribe-2.0-GGUF](https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF) / [cohere-transcribe-2.0-nano-GGUF](https://huggingface.co/cstr/cohere-transcribe-2.0-nano-GGUF) |
+| **PipeWire** & **FFmpeg** | MIT / LGPL / GPL (invoked as system subprocesses) | Linux system packages |
 
 Copyright (C) 2026 Orlando Aguilar — `orlando.aguilar@ouarit.com`

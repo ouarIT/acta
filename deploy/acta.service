@@ -12,6 +12,8 @@ ExecStart=%h/.local/bin/acta daemon
 Restart=on-failure
 RestartSec=3
 Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+NoNewPrivileges=yes
+UMask=0077
 
 [Install]
 WantedBy=default.target

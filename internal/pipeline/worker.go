@@ -60,11 +60,11 @@ func (w *Worker) Start(ctx context.Context) {
 				w.setProcessing(filepath.Base(job.AudioPath), -1)
 				folder, err := w.ProcessNow(ctx, job)
 				if err != nil {
-					log.Printf("[pipeline] error procesando %s: %v", job.AudioPath, err)
-					w.notifier.Warn("pipeline-err", "Error al procesar acta", err.Error(), 0)
+					log.Printf("[pipeline] failed to process %s: %v", job.AudioPath, err)
+					w.notifier.Warn("pipeline-err", "Failed to process meeting", err.Error(), 0)
 				} else {
-					log.Printf("[pipeline] acta lista en %s", folder)
-					w.notifier.Done("Acta generada", "Guardada en "+folder)
+					log.Printf("[pipeline] minutes ready in %s", folder)
+					w.notifier.Done("Meeting minutes ready", "Saved to "+folder)
 				}
 				w.setProcessing("", 0)
 			}
@@ -97,30 +97,59 @@ func (w *Worker) QueueStatus() (string, int) {
 	return w.inProgress, w.pending
 }
 
+type docNames struct {
+	transcript string
+	minutes    string
+	audioBase  string
+	isSpanish  bool
+}
+
+func resolveDocNames(lang string) docNames {
+	if strings.EqualFold(strings.TrimSpace(lang), "es") {
+		return docNames{
+			transcript: "transcripcion.md",
+			minutes:    "acuerdos.md",
+			audioBase:  "grabacion",
+			isSpanish:  true,
+		}
+	}
+	return docNames{
+		transcript: "transcript.md",
+		minutes:    "minutes.md",
+		audioBase:  "recording",
+		isSpanish:  false,
+	}
+}
+
 // ProcessNow runs ASR -> LLM -> Markdown folder generation synchronously.
 func (w *Worker) ProcessNow(ctx context.Context, job Job) (string, error) {
 	if job.StartedAt.IsZero() {
 		job.StartedAt = time.Now()
 	}
-	log.Printf("[pipeline] transcribiendo %s (stereo_split=%v)...", job.AudioPath, job.StereoSplit)
+	log.Printf("[pipeline] transcribing %s (stereo_split=%v)...", job.AudioPath, job.StereoSplit)
 	asrRes, err := asr.Transcribe(ctx, w.cfg, job.AudioPath, job.StereoSplit)
 	if err != nil {
 		return "", err
 	}
 	transcriptBody := asrRes.RenderMarkdown()
 	if strings.TrimSpace(transcriptBody) == "" {
-		return "", fmt.Errorf("la transcripción resultó vacía (sin voz detectable)")
+		return "", fmt.Errorf("transcript is empty (no detectable speech)")
 	}
 
-	log.Printf("[pipeline] transcripción lista (%d segmentos en %s). Generando acta local...",
+	log.Printf("[pipeline] transcript ready (%d segments in %s). Generating local minutes...",
 		len(asrRes.Segments), asrRes.Elapsed.Round(time.Millisecond))
 
 	sum, llmErr := llm.Summarize(ctx, w.cfg, transcriptBody)
 	if llmErr != nil {
-		log.Printf("[pipeline] aviso: LLM local no disponible (%v). Se guardará la transcripción completa.", llmErr)
+		log.Printf("[pipeline] warning: local LLM unavailable (%v). Full transcript will still be saved.", llmErr)
 	}
 
-	slug := "sesion"
+	names := resolveDocNames(w.cfg.EffectiveSummaryLanguage())
+
+	slug := "session"
+	if names.isSpanish {
+		slug = "sesion"
+	}
 	if job.CustomName != "" {
 		slug = llm.SanitizeSlug(job.CustomName)
 	} else if sum != nil && sum.Slug != "" {
@@ -132,21 +161,21 @@ func (w *Worker) ProcessNow(ctx context.Context, job Job) (string, error) {
 	folderName := fmt.Sprintf("%s_%s", job.StartedAt.Format("2006-01-02_15-04"), slug)
 	outDir := filepath.Join(w.cfg.OutputDir, folderName)
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		return "", fmt.Errorf("error creando carpeta destino %s: %w", outDir, err)
+		return "", fmt.Errorf("failed to create output directory %s: %w", outDir, err)
 	}
 
-	transcriptDoc := renderTranscriptFile(job, asrRes, transcriptBody)
-	if err := os.WriteFile(filepath.Join(outDir, "transcripcion.md"), []byte(transcriptDoc), 0o644); err != nil {
+	transcriptDoc := renderTranscriptFile(job, asrRes, transcriptBody, names)
+	if err := os.WriteFile(filepath.Join(outDir, names.transcript), []byte(transcriptDoc), 0o644); err != nil {
 		return "", err
 	}
 
-	readmeDoc := renderReadmeFile(job, asrRes, sum, llmErr, w.cfg)
+	readmeDoc := renderReadmeFile(job, asrRes, sum, llmErr, w.cfg, names)
 	if err := os.WriteFile(filepath.Join(outDir, "README.md"), []byte(readmeDoc), 0o644); err != nil {
 		return "", err
 	}
 
-	acuerdosDoc := renderAcuerdosFile(job, sum, llmErr)
-	if err := os.WriteFile(filepath.Join(outDir, "acuerdos.md"), []byte(acuerdosDoc), 0o644); err != nil {
+	minutesDoc := renderMinutesFile(job, sum, llmErr, names)
+	if err := os.WriteFile(filepath.Join(outDir, names.minutes), []byte(minutesDoc), 0o644); err != nil {
 		return "", err
 	}
 
@@ -154,9 +183,9 @@ func (w *Worker) ProcessNow(ctx context.Context, job Job) (string, error) {
 		if w.cfg.KeepAudio {
 			audioDir := filepath.Join(outDir, "audio")
 			if err := os.MkdirAll(audioDir, 0o755); err == nil {
-				dst := filepath.Join(audioDir, "grabacion"+filepath.Ext(job.AudioPath))
+				dst := filepath.Join(audioDir, names.audioBase+filepath.Ext(job.AudioPath))
 				if err := moveFile(job.AudioPath, dst); err != nil {
-					log.Printf("[pipeline] aviso moviendo audio a %s: %v", dst, err)
+					log.Printf("[pipeline] warning: failed to move audio to %s: %v", dst, err)
 				}
 			}
 		} else {
@@ -169,123 +198,241 @@ func (w *Worker) ProcessNow(ctx context.Context, job Job) (string, error) {
 
 // SummarizeFolder re-runs local LLM summarization on an already-transcribed folder.
 func SummarizeFolder(ctx context.Context, cfg *config.Config, folder string) error {
-	transcriptPath := filepath.Join(folder, "transcripcion.md")
-	raw, err := os.ReadFile(transcriptPath)
-	if err != nil {
-		return fmt.Errorf("no se pudo leer %s: %w", transcriptPath, err)
+	names := resolveDocNames(cfg.EffectiveSummaryLanguage())
+	candidates := []string{names.transcript, "transcript.md", "transcripcion.md"}
+	var transcriptPath string
+	var raw []byte
+	var readErr error
+	for _, c := range candidates {
+		p := filepath.Join(folder, c)
+		data, err := os.ReadFile(p)
+		if err == nil {
+			transcriptPath = p
+			raw = data
+			break
+		}
+		readErr = err
 	}
+	if transcriptPath == "" {
+		return fmt.Errorf("failed to read transcript.md or transcripcion.md in %s: %w", folder, readErr)
+	}
+	if filepath.Base(transcriptPath) == "transcripcion.md" && !names.isSpanish {
+		if _, err := os.Stat(filepath.Join(folder, "transcript.md")); err != nil {
+			names.transcript = "transcripcion.md"
+		}
+	}
+
 	sum, err := llm.Summarize(ctx, cfg, string(raw))
 	if err != nil {
 		return err
 	}
 	job := Job{StartedAt: time.Now(), AppName: filepath.Base(folder)}
-	acuerdosDoc := renderAcuerdosFile(job, sum, nil)
-	if err := os.WriteFile(filepath.Join(folder, "acuerdos.md"), []byte(acuerdosDoc), 0o644); err != nil {
+	minutesDoc := renderMinutesFile(job, sum, nil, names)
+	if err := os.WriteFile(filepath.Join(folder, names.minutes), []byte(minutesDoc), 0o644); err != nil {
 		return err
 	}
-	readmeDoc := renderReadmeFile(job, &asr.Result{Model: filepath.Base(cfg.ASRModelPath), Language: cfg.ASRLanguage}, sum, nil, cfg)
+	readmeDoc := renderReadmeFile(job, &asr.Result{Model: filepath.Base(cfg.ASRModelPath), Language: cfg.ASRLanguage}, sum, nil, cfg, names)
 	return os.WriteFile(filepath.Join(folder, "README.md"), []byte(readmeDoc), 0o644)
 }
 
-func renderTranscriptFile(job Job, res *asr.Result, body string) string {
+func renderTranscriptFile(job Job, res *asr.Result, body string, names docNames) string {
 	var b strings.Builder
-	b.WriteString("# Transcripción\n\n")
-	fmt.Fprintf(&b, "- **Fecha:** %s\n", job.StartedAt.Format("2006-01-02 15:04:05"))
-	if res.Duration > 0 {
-		fmt.Fprintf(&b, "- **Duración:** %s\n", res.Duration.Round(time.Second))
-	}
-	fmt.Fprintf(&b, "- **Modelo ASR:** `%s` (`%s`, idioma `%s`)\n", res.Model, res.Backend, res.Language)
-	fmt.Fprintf(&b, "- **Tiempo de transcripción:** %s\n", res.Elapsed.Round(time.Millisecond))
-	if job.AppName != "" {
-		fmt.Fprintf(&b, "- **Origen:** %s\n", job.AppName)
+	if names.isSpanish {
+		b.WriteString("# Transcripción\n\n")
+		fmt.Fprintf(&b, "- **Fecha:** %s\n", job.StartedAt.Format("2006-01-02 15:04:05"))
+		if res.Duration > 0 {
+			fmt.Fprintf(&b, "- **Duración:** %s\n", res.Duration.Round(time.Second))
+		}
+		fmt.Fprintf(&b, "- **Modelo ASR:** `%s` (`%s`, idioma `%s`)\n", res.Model, res.Backend, res.Language)
+		fmt.Fprintf(&b, "- **Tiempo de transcripción:** %s\n", res.Elapsed.Round(time.Millisecond))
+		if job.AppName != "" {
+			fmt.Fprintf(&b, "- **Origen:** %s\n", job.AppName)
+		}
+	} else {
+		b.WriteString("# Transcript\n\n")
+		fmt.Fprintf(&b, "- **Date:** %s\n", job.StartedAt.Format("2006-01-02 15:04:05"))
+		if res.Duration > 0 {
+			fmt.Fprintf(&b, "- **Duration:** %s\n", res.Duration.Round(time.Second))
+		}
+		fmt.Fprintf(&b, "- **ASR Model:** `%s` (`%s`, language `%s`)\n", res.Model, res.Backend, res.Language)
+		fmt.Fprintf(&b, "- **Transcription time:** %s\n", res.Elapsed.Round(time.Millisecond))
+		if job.AppName != "" {
+			fmt.Fprintf(&b, "- **Source:** %s\n", job.AppName)
+		}
 	}
 	b.WriteString("\n---\n\n")
 	b.WriteString(body)
 	return b.String()
 }
 
-func renderReadmeFile(job Job, res *asr.Result, sum *llm.Summary, llmErr error, cfg *config.Config) string {
+func renderReadmeFile(job Job, res *asr.Result, sum *llm.Summary, llmErr error, cfg *config.Config, names docNames) string {
 	var b strings.Builder
-	title := "Sesión " + job.StartedAt.Format("2006-01-02 15:04")
-	if sum != nil && sum.Titulo != "" {
-		title = sum.Titulo
+	if names.isSpanish {
+		title := "Sesión " + job.StartedAt.Format("2006-01-02 15:04")
+		if sum != nil && sum.Title != "" {
+			title = sum.Title
+		}
+		fmt.Fprintf(&b, "# %s\n\n", title)
+		b.WriteString("## Datos de la sesión\n")
+		fmt.Fprintf(&b, "- **Fecha:** %s\n", job.StartedAt.Format("2006-01-02 15:04"))
+		if res.Duration > 0 {
+			fmt.Fprintf(&b, "- **Duración:** %s\n", res.Duration.Round(time.Second))
+		}
+		fmt.Fprintf(&b, "- **Perfil:** `%s` | **ASR:** `%s`\n", cfg.Profile, res.Model)
+		if sum != nil && sum.ModelUsed != "" {
+			fmt.Fprintf(&b, "- **LLM local:** `%s` (`%s`)\n", sum.ModelUsed, sum.EndpointUsed)
+		} else if llmErr != nil {
+			fmt.Fprintf(&b, "- **LLM local:** Pendiente (ejecuta `acta summarize <carpeta>` cuando tu servidor LLM esté activo)\n")
+		}
+
+		b.WriteString("\n## Archivos\n")
+		fmt.Fprintf(&b, "- `%s` — Acciones, temas tratados, acuerdos y pendientes.\n", names.minutes)
+		fmt.Fprintf(&b, "- `%s` — Transcripción completa con marcas de tiempo.\n", names.transcript)
+
+		if sum != nil && sum.ExecutiveSummary != "" {
+			b.WriteString("\n## Resumen ejecutivo\n\n")
+			b.WriteString(sum.ExecutiveSummary + "\n")
+		}
+		if sum != nil && len(sum.Participants) > 0 {
+			b.WriteString("\n## Participantes mencionados\n")
+			for _, p := range sum.Participants {
+				fmt.Fprintf(&b, "- %s\n", p)
+			}
+		}
+		return b.String()
+	}
+
+	title := "Session " + job.StartedAt.Format("2006-01-02 15:04")
+	if sum != nil && sum.Title != "" {
+		title = sum.Title
 	}
 	fmt.Fprintf(&b, "# %s\n\n", title)
-	b.WriteString("## Datos de la sesión\n")
-	fmt.Fprintf(&b, "- **Fecha:** %s\n", job.StartedAt.Format("2006-01-02 15:04"))
+	b.WriteString("## Session Details\n")
+	fmt.Fprintf(&b, "- **Date:** %s\n", job.StartedAt.Format("2006-01-02 15:04"))
 	if res.Duration > 0 {
-		fmt.Fprintf(&b, "- **Duración:** %s\n", res.Duration.Round(time.Second))
+		fmt.Fprintf(&b, "- **Duration:** %s\n", res.Duration.Round(time.Second))
 	}
-	fmt.Fprintf(&b, "- **Perfil:** `%s` | **ASR:** `%s`\n", cfg.Profile, res.Model)
+	fmt.Fprintf(&b, "- **Profile:** `%s` | **ASR:** `%s`\n", cfg.Profile, res.Model)
 	if sum != nil && sum.ModelUsed != "" {
-		fmt.Fprintf(&b, "- **LLM local:** `%s` (`%s`)\n", sum.ModelUsed, sum.EndpointUsed)
+		fmt.Fprintf(&b, "- **Local LLM:** `%s` (`%s`)\n", sum.ModelUsed, sum.EndpointUsed)
 	} else if llmErr != nil {
-		fmt.Fprintf(&b, "- **LLM local:** Pendiente (ejecuta `acta summarize <carpeta>` cuando tu servidor LLM esté activo)\n")
+		fmt.Fprintf(&b, "- **Local LLM:** Pending (run `acta summarize <folder>` once your LLM server is running)\n")
 	}
 
-	b.WriteString("\n## Archivos\n")
-	b.WriteString("- `acuerdos.md` — Acciones, temas tratados, acuerdos y pendientes.\n")
-	b.WriteString("- `transcripcion.md` — Transcripción completa con marcas de tiempo.\n")
+	b.WriteString("\n## Files\n")
+	fmt.Fprintf(&b, "- `%s` — Action items, topics discussed, agreements, and open questions.\n", names.minutes)
+	fmt.Fprintf(&b, "- `%s` — Full timestamped transcript.\n", names.transcript)
 
-	if sum != nil && sum.ResumenEjecutivo != "" {
-		b.WriteString("\n## Resumen ejecutivo\n\n")
-		b.WriteString(sum.ResumenEjecutivo + "\n")
+	if sum != nil && sum.ExecutiveSummary != "" {
+		b.WriteString("\n## Executive Summary\n\n")
+		b.WriteString(sum.ExecutiveSummary + "\n")
 	}
-	if sum != nil && len(sum.Participantes) > 0 {
-		b.WriteString("\n## Participantes mencionados\n")
-		for _, p := range sum.Participantes {
+	if sum != nil && len(sum.Participants) > 0 {
+		b.WriteString("\n## Mentioned Participants\n")
+		for _, p := range sum.Participants {
 			fmt.Fprintf(&b, "- %s\n", p)
 		}
 	}
 	return b.String()
 }
 
-func renderAcuerdosFile(job Job, sum *llm.Summary, llmErr error) string {
+func renderMinutesFile(job Job, sum *llm.Summary, llmErr error, names docNames) string {
 	var b strings.Builder
-	b.WriteString("# Acta de Acuerdos y Acciones\n\n")
-	fmt.Fprintf(&b, "**Fecha:** %s\n\n", job.StartedAt.Format("2006-01-02 15:04"))
+	if names.isSpanish {
+		b.WriteString("# Acta de Acuerdos y Acciones\n\n")
+		fmt.Fprintf(&b, "**Fecha:** %s\n\n", job.StartedAt.Format("2006-01-02 15:04"))
 
-	if sum == nil {
-		b.WriteString("> **Nota:** La transcripción se guardó correctamente en `transcripcion.md`, pero ningún servidor LLM local respondió al terminar la sesión.\n>\n")
-		if llmErr != nil {
-			fmt.Fprintf(&b, "> Detalle: `%s`\n>\n", llmErr.Error())
+		if sum == nil {
+			fmt.Fprintf(&b, "> **Nota:** La transcripción se guardó correctamente en `%s`, pero ningún servidor LLM local respondió al terminar la sesión.\n>\n", names.transcript)
+			if llmErr != nil {
+				fmt.Fprintf(&b, "> Detalle: `%s`\n>\n", llmErr.Error())
+			}
+			b.WriteString("> Para generar automáticamente este archivo más tarde, inicia tu servidor LLM local y ejecuta `acta summarize <ruta-de-esta-carpeta>`.\n")
+			return b.String()
 		}
-		b.WriteString("> Para generar automáticamente este archivo más tarde, inicia tu servidor LLM local y ejecuta `acta summarize <ruta-de-esta-carpeta>`.\n")
+
+		b.WriteString("## 1. Acciones y tareas (Checklist)\n")
+		if len(sum.ActionItems) == 0 {
+			b.WriteString("- *(Sin acciones explícitas identificadas)*\n")
+		} else {
+			for _, t := range sum.ActionItems {
+				fmt.Fprintf(&b, "- [ ] %s\n", t)
+			}
+		}
+
+		b.WriteString("\n## 2. Temas tratados\n")
+		if len(sum.TopicsDiscussed) == 0 {
+			b.WriteString("- *(Sin temas específicos registrados)*\n")
+		} else {
+			for _, s := range sum.TopicsDiscussed {
+				fmt.Fprintf(&b, "- %s\n", s)
+			}
+		}
+
+		b.WriteString("\n## 3. Acuerdos y decisiones\n")
+		if len(sum.Agreements) == 0 {
+			b.WriteString("- *(Sin acuerdos explícitos registrados)*\n")
+		} else {
+			for _, a := range sum.Agreements {
+				fmt.Fprintf(&b, "- %s\n", a)
+			}
+		}
+
+		b.WriteString("\n## 4. Preguntas abiertas y pendientes\n")
+		if len(sum.OpenQuestions) == 0 {
+			b.WriteString("- *(Ninguno)*\n")
+		} else {
+			for _, p := range sum.OpenQuestions {
+				fmt.Fprintf(&b, "- %s\n", p)
+			}
+		}
 		return b.String()
 	}
 
-	b.WriteString("## 1. Acciones y tareas (Checklist)\n")
-	if len(sum.Acciones) == 0 {
-		b.WriteString("- *(Sin acciones explícitas identificadas)*\n")
+	b.WriteString("# Meeting Minutes & Action Items\n\n")
+	fmt.Fprintf(&b, "**Date:** %s\n\n", job.StartedAt.Format("2006-01-02 15:04"))
+
+	if sum == nil {
+		fmt.Fprintf(&b, "> **Note:** The full transcript was saved to `%s`, but no local LLM server responded when the session ended.\n>\n", names.transcript)
+		if llmErr != nil {
+			fmt.Fprintf(&b, "> Details: `%s`\n>\n", llmErr.Error())
+		}
+		b.WriteString("> To generate this file later, start your local LLM server and run `acta summarize <path-to-this-folder>`.\n")
+		return b.String()
+	}
+
+	b.WriteString("## 1. Action Items (Checklist)\n")
+	if len(sum.ActionItems) == 0 {
+		b.WriteString("- *(No explicit action items identified)*\n")
 	} else {
-		for _, t := range sum.Acciones {
+		for _, t := range sum.ActionItems {
 			fmt.Fprintf(&b, "- [ ] %s\n", t)
 		}
 	}
 
-	b.WriteString("\n## 2. Temas tratados\n")
-	if len(sum.TemasTratados) == 0 {
-		b.WriteString("- *(Sin temas específicos registrados)*\n")
+	b.WriteString("\n## 2. Topics Discussed\n")
+	if len(sum.TopicsDiscussed) == 0 {
+		b.WriteString("- *(No specific topics recorded)*\n")
 	} else {
-		for _, s := range sum.TemasTratados {
+		for _, s := range sum.TopicsDiscussed {
 			fmt.Fprintf(&b, "- %s\n", s)
 		}
 	}
 
-	b.WriteString("\n## 3. Acuerdos y decisiones\n")
-	if len(sum.Acuerdos) == 0 {
-		b.WriteString("- *(Sin acuerdos explícitos registrados)*\n")
+	b.WriteString("\n## 3. Agreements & Decisions\n")
+	if len(sum.Agreements) == 0 {
+		b.WriteString("- *(No explicit agreements recorded)*\n")
 	} else {
-		for _, a := range sum.Acuerdos {
+		for _, a := range sum.Agreements {
 			fmt.Fprintf(&b, "- %s\n", a)
 		}
 	}
 
-	b.WriteString("\n## 4. Preguntas abiertas y pendientes\n")
-	if len(sum.PreguntasAbiertas) == 0 {
-		b.WriteString("- *(Ninguno)*\n")
+	b.WriteString("\n## 4. Open Questions & Follow-ups\n")
+	if len(sum.OpenQuestions) == 0 {
+		b.WriteString("- *(None)*\n")
 	} else {
-		for _, p := range sum.PreguntasAbiertas {
+		for _, p := range sum.OpenQuestions {
 			fmt.Fprintf(&b, "- %s\n", p)
 		}
 	}

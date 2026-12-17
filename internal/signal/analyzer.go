@@ -144,7 +144,7 @@ func (a *Analyzer) evaluateWindowLocked(micSystemMuted bool) {
 		a.micDeadSec += dt
 		if a.cfg.MicZeroAlertSec > 0 && a.micDeadSec >= a.cfg.MicZeroAlertSec && !a.firedMicDead {
 			a.firedMicDead = true
-			a.emitLocked(AlertMicDead, "Tu micrófono no envía señal (posible mute físico o desconexión).")
+			a.emitLocked(AlertMicDead, "Your microphone is sending no signal (check hardware mute or connection).")
 		}
 	} else {
 		a.micDeadSec = 0
@@ -158,7 +158,7 @@ func (a *Analyzer) evaluateWindowLocked(micSystemMuted bool) {
 		a.remoteZeroStartSec += dt
 		if a.cfg.RemoteZeroAlertSec > 0 && a.remoteZeroStartSec >= a.cfg.RemoteZeroAlertSec && !a.firedRemoteStart {
 			a.firedRemoteStart = true
-			a.emitLocked(AlertRemoteSilentAtStart, "No se detecta audio entrante en el canal remoto (verifica salida de audio).")
+			a.emitLocked(AlertRemoteSilentAtStart, "No incoming audio detected on the remote channel (check your audio output).")
 		}
 	}
 
@@ -167,7 +167,7 @@ func (a *Analyzer) evaluateWindowLocked(micSystemMuted bool) {
 		a.asymmetrySec += dt
 		if a.cfg.AsymmetryAlertSec > 0 && a.asymmetrySec >= a.cfg.AsymmetryAlertSec && !a.firedAsymmetry {
 			a.firedAsymmetry = true
-			a.emitLocked(AlertAsymmetry, "Solo se recibe audio de un lado por un periodo prolongado (posible cambio de dispositivo).")
+			a.emitLocked(AlertAsymmetry, "Audio is only arriving on one channel for an extended period (possible device switch).")
 		}
 	} else if micVoice && remoteVoice {
 		a.asymmetrySec = 0
@@ -179,7 +179,7 @@ func (a *Analyzer) evaluateWindowLocked(micSystemMuted bool) {
 		a.deadAirSec += dt
 		if a.cfg.DeadAirStopSec > 0 && a.deadAirSec >= a.cfg.DeadAirStopSec && !a.firedDeadAir {
 			a.firedDeadAir = true
-			a.emitLocked(AlertDeadAirTimeout, "Silencio prolongado en ambos canales; cerrando sesión automáticamente.")
+			a.emitLocked(AlertDeadAirTimeout, "Extended silence on both channels; automatically stopping the session.")
 		}
 	} else {
 		a.deadAirSec = 0

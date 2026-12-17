@@ -18,3 +18,22 @@ config.local.json
 .idea/
 .vscode/
 *.swp
+
+# Más formatos de audio/video
+*.m4a
+*.flac
+*.ogg
+*.webm
+*.mkv
+
+# Secretos y logs
+.env
+*.log
+
+# Releases locales
+/dist/
+
+# Carpetas de agentes de código (agy crea las suyas en el workspace)
+.gemini/
+.agents/
+.claude/

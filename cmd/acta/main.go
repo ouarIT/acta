@@ -61,7 +61,7 @@ func main() {
 	case "help", "-h", "--help":
 		printUsage()
 	default:
-		fmt.Fprintf(os.Stderr, "Subcomando desconocido: %s\n\n", sub)
+		fmt.Fprintf(os.Stderr, "Unknown subcommand: %s\n\n", sub)
 		printUsage()
 		os.Exit(1)
 	}
@@ -74,35 +74,36 @@ func main() {
 
 func printUsage() {
 	fmt.Printf(`acta v%s — Acta, non verba
-Demonio local para convertir reuniones en transcripciones y acuerdos accionables
-(PipeWire + Cohere Transcribe 2 + LLM local, 100%% offline).
+Local daemon that turns meetings into transcripts and actionable minutes
+(PipeWire + Cohere Transcribe 2 + local LLM, 100%% offline).
 
-Uso:
-  acta <comando> [opciones]
+Usage:
+  acta <command> [options]
 
-Comandos:
-  init [--profile desktop|laptop] [--force]   Crea ~/.config/acta/config.json
-  doctor                                      Verifica PipeWire, CrispASR, modelos GGUF y LLM local
-  daemon                                      Ejecuta el demonio automático (uso normal con systemd --user)
-  status                                      Muestra estado actual, niveles dBFS de señal y cola
-  pause [duración]                            Pausa la grabación automática (ej: 'acta pause 30m')
-  resume                                      Reanuda la vigilancia automática
-  stop                                        Detiene la grabación en curso y la procesa de inmediato
-  import <archivo> [--stereo-split] [--name]  Transcribe y resume un archivo existente (.mp4/.opus/.wav)
-  summarize <carpeta>                         Genera/regenera README.md y acuerdos.md con el LLM local
+Commands:
+  init [--profile desktop|laptop] [--lang en|es] [--force]   Create ~/.config/acta/config.json
+  doctor                                                     Verify PipeWire, CrispASR, GGUF model, and local LLM
+  daemon                                                     Run the automatic daemon (typically via systemd --user)
+  status                                                     Show daemon state, dBFS signal levels, and queue
+  pause [duration]                                           Pause automatic recording (e.g. 'acta pause 30m')
+  resume                                                     Resume automatic call monitoring
+  stop                                                       Stop the active recording and process it immediately
+  import <file> [--stereo-split] [--name topic]              Transcribe and summarize an existing media file
+  summarize <folder>                                         Generate or regenerate README.md and minutes with local LLM
 `, version)
 }
 
 func cmdInit(args []string) error {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
-	profile := fs.String("profile", "desktop", "Perfil de configuración: desktop o laptop")
-	force := fs.Bool("force", false, "Sobrescribir archivo de configuración existente")
+	profile := fs.String("profile", "desktop", "Configuration profile: desktop or laptop")
+	lang := fs.String("lang", "en", "Default language for ASR and meeting minutes: en or es")
+	force := fs.Bool("force", false, "Overwrite existing configuration file")
 	_ = fs.Parse(args)
 
 	path := config.ConfigPath()
 	if !*force {
 		if _, err := os.Stat(path); err == nil {
-			return fmt.Errorf("ya existe %s (usa --force para sobrescribir)", path)
+			return fmt.Errorf("%s already exists (use --force to overwrite)", path)
 		}
 	}
 
@@ -113,15 +114,19 @@ func cmdInit(args []string) error {
 	case "laptop":
 		cfg = config.DefaultLaptopConfig()
 	default:
-		return fmt.Errorf("perfil inválido %q (usa 'desktop' o 'laptop')", *profile)
+		return fmt.Errorf("invalid profile %q (use 'desktop' or 'laptop')", *profile)
+	}
+
+	if err := cfg.ApplyLanguage(*lang); err != nil {
+		return err
 	}
 
 	if err := config.Save(cfg, path); err != nil {
 		return err
 	}
-	fmt.Printf("Configuración creada (%s): %s\n", cfg.Profile, path)
-	fmt.Printf("  Modelo ASR : %s\n", cfg.ASRModelPath)
-	fmt.Printf("  Salida     : %s\n", cfg.OutputDir)
+	fmt.Printf("Configuration created (%s, lang=%s): %s\n", cfg.Profile, cfg.SummaryLanguage, path)
+	fmt.Printf("  ASR Model : %s\n", cfg.ASRModelPath)
+	fmt.Printf("  Output    : %s\n", cfg.OutputDir)
 	return nil
 }
 
@@ -131,59 +136,59 @@ func cmdDoctor(args []string) error {
 		return err
 	}
 
-	fmt.Printf("=== acta doctor (perfil: %s) ===\n", cfg.Profile)
-	fmt.Printf("Configuración : %s\n", config.ConfigPath())
-	fmt.Printf("Salida actas  : %s\n\n", cfg.OutputDir)
+	fmt.Printf("=== acta doctor (profile: %s, lang: %s/%s) ===\n", cfg.Profile, cfg.ASRLanguage, cfg.EffectiveSummaryLanguage())
+	fmt.Printf("Config     : %s\n", config.ConfigPath())
+	fmt.Printf("Output dir : %s\n\n", cfg.OutputDir)
 
-	fmt.Println("[1] Herramientas del sistema")
+	fmt.Println("[1] System tools")
 	bins := []string{"pw-dump", "pactl", "ffmpeg", "ffprobe", "notify-send", cfg.ASRBinary}
 	allOK := true
 	for _, b := range bins {
 		p, err := exec.LookPath(b)
 		if err != nil {
-			fmt.Printf("  [FALLO] %-12s -> no encontrado en PATH\n", b)
+			fmt.Printf("  [FAIL] %-12s -> not found in PATH\n", b)
 			allOK = false
 		} else {
-			fmt.Printf("  [OK]    %-12s -> %s\n", b, p)
+			fmt.Printf("  [OK]   %-12s -> %s\n", b, p)
 		}
 	}
 
-	fmt.Println("\n[2] Modelo ASR (Cohere Transcribe 2 GGUF)")
+	fmt.Println("\n[2] ASR model (Cohere Transcribe 2 GGUF)")
 	if info, err := os.Stat(cfg.ASRModelPath); err != nil {
-		fmt.Printf("  [FALLO] %s (no existe)\n", cfg.ASRModelPath)
+		fmt.Printf("  [FAIL] %s (not found)\n", cfg.ASRModelPath)
 		allOK = false
 	} else {
-		fmt.Printf("  [OK]    %s (%.1f MB, backend=%s, gpu=%s)\n",
+		fmt.Printf("  [OK]   %s (%.1f MB, backend=%s, gpu=%s)\n",
 			cfg.ASRModelPath, float64(info.Size())/1e6, cfg.ASRBackend, cfg.ASRGpuBackend)
 	}
 
-	fmt.Println("\n[3] Audio PipeWire actual")
+	fmt.Println("\n[3] Current PipeWire audio")
 	micSrc, sinkMon := pipewire.ResolvePulseDefaults()
 	muted := pipewire.IsDefaultSourceMuted()
-	fmt.Printf("  Micrófono (L) : %s (muted=%v)\n", micSrc, muted)
-	fmt.Printf("  Monitor   (R) : %s\n", sinkMon)
+	fmt.Printf("  Microphone (L) : %s (muted=%v)\n", micSrc, muted)
+	fmt.Printf("  Monitor    (R) : %s\n", sinkMon)
 
-	fmt.Println("\n[4] Servidores LLM locales / LAN (para minutas y acuerdos)")
+	fmt.Println("\n[4] Local / LAN LLM servers (for minutes & action items)")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	statuses := llm.ProbeEndpoints(ctx, cfg.LLMEndpoints)
 	anyLLM := false
 	for _, st := range statuses {
 		if st.Reachable {
-			fmt.Printf("  [OK]    %-16s (%s) -> modelo: %s\n", st.Name, st.BaseURL, st.Model)
+			fmt.Printf("  [OK]   %-16s (%s) -> model: %s\n", st.Name, st.BaseURL, st.Model)
 			anyLLM = true
 		} else {
-			fmt.Printf("  [AVISO] %-16s (%s) -> inaccesible (%s)\n", st.Name, st.BaseURL, st.Error)
+			fmt.Printf("  [WARN] %-16s (%s) -> unreachable (%s)\n", st.Name, st.BaseURL, st.Error)
 		}
 	}
 	if !anyLLM {
-		fmt.Println("  Nota: Sin LLM activo, 'acta' guardará la transcripción completa y podrás ejecutar 'acta summarize <carpeta>' después.")
+		fmt.Println("  Note: Without an active LLM server, 'acta' still saves the full transcript and you can run 'acta summarize <folder>' later.")
 	}
 
 	if !allOK {
-		return fmt.Errorf("faltan dependencias críticas (revisa los elementos marcados [FALLO])")
+		return fmt.Errorf("missing critical dependencies (check items marked [FAIL])")
 	}
-	fmt.Println("\nTodo listo para operar 100% local.")
+	fmt.Println("\nEverything is ready to run 100% locally.")
 	return nil
 }
 
@@ -205,21 +210,21 @@ func cmdStatus() error {
 		return err
 	}
 	st := resp.Status
-	fmt.Printf("Estado     : %s (perfil: %s)\n", st.State, st.Profile)
+	fmt.Printf("State      : %s (profile: %s)\n", st.State, st.Profile)
 	if st.ActiveApp != "" {
-		fmt.Printf("App activa : %s\n", st.ActiveApp)
+		fmt.Printf("Active app : %s\n", st.ActiveApp)
 	}
 	if st.PausedUntil != nil {
-		fmt.Printf("Pausado    : hasta %s\n", st.PausedUntil.Format("15:04:05"))
+		fmt.Printf("Paused     : until %s\n", st.PausedUntil.Format("15:04:05"))
 	}
 	if st.Telemetry != nil {
 		t := st.Telemetry
-		fmt.Printf("Señal Mic  : %.1f dBFS (voz=%v, sin_señal=%ds)\n", t.MicDBFS, t.MicActive, t.MicDeadSec)
-		fmt.Printf("Señal Call : %.1f dBFS (voz=%v, silencio_total=%ds)\n", t.RemoteDBFS, t.RemoteActive, t.DeadAirSec)
-		fmt.Printf("Grabado    : %ds (alertas=%d)\n", t.ElapsedSec, t.AlertsFired)
+		fmt.Printf("Mic signal : %.1f dBFS (voice=%v, dead=%ds)\n", t.MicDBFS, t.MicActive, t.MicDeadSec)
+		fmt.Printf("Call audio : %.1f dBFS (voice=%v, dead_air=%ds)\n", t.RemoteDBFS, t.RemoteActive, t.DeadAirSec)
+		fmt.Printf("Recorded   : %ds (alerts=%d)\n", t.ElapsedSec, t.AlertsFired)
 	}
 	if st.ProcessingJob != "" || st.QueuedJobs > 0 {
-		fmt.Printf("Cola       : procesando=%q, pendientes=%d\n", st.ProcessingJob, st.QueuedJobs)
+		fmt.Printf("Queue      : processing=%q, pending=%d\n", st.ProcessingJob, st.QueuedJobs)
 	}
 	fmt.Printf("Audio      : mic=%s (muted=%v) | sink=%s\n", st.DefaultSource, st.SourceMuted, st.DefaultSink)
 	return nil
@@ -258,7 +263,7 @@ func cmdImport(args []string) error {
 			stereoSplit = true
 		case "--name", "-name":
 			if i+1 >= len(args) {
-				return fmt.Errorf("--name requiere un valor")
+				return fmt.Errorf("--name requires a value")
 			}
 			i++
 			customName = args[i]
@@ -272,7 +277,7 @@ func cmdImport(args []string) error {
 	}
 
 	if len(positional) < 1 {
-		return fmt.Errorf("especifica el archivo a importar: acta import <ruta-archivo> [--stereo-split] [--name tema]")
+		return fmt.Errorf("specify a file to import: acta import <file-path> [--stereo-split] [--name topic]")
 	}
 	inputPath, err := filepath.Abs(positional[0])
 	if err != nil {
@@ -298,13 +303,13 @@ func cmdImport(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Carpeta generada: %s\n", outDir)
+	fmt.Printf("Output folder created: %s\n", outDir)
 	return nil
 }
 
 func cmdSummarize(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("especifica la carpeta del acta: acta summarize <carpeta>")
+		return fmt.Errorf("specify the session folder: acta summarize <folder>")
 	}
 	folder, err := filepath.Abs(args[0])
 	if err != nil {
@@ -320,6 +325,6 @@ func cmdSummarize(args []string) error {
 	if err := pipeline.SummarizeFolder(ctx, cfg, folder); err != nil {
 		return err
 	}
-	fmt.Printf("Acta actualizada en: %s\n", folder)
+	fmt.Printf("Meeting minutes updated in: %s\n", folder)
 	return nil
 }

@@ -63,10 +63,10 @@ type crispJSON struct {
 func Transcribe(ctx context.Context, cfg *config.Config, inputPath string, stereoSplit bool) (*Result, error) {
 	started := time.Now()
 	if _, err := os.Stat(inputPath); err != nil {
-		return nil, fmt.Errorf("archivo de audio no encontrado: %w", err)
+		return nil, fmt.Errorf("audio file not found: %w", err)
 	}
 	if _, err := os.Stat(cfg.ASRModelPath); err != nil {
-		return nil, fmt.Errorf("modelo ASR GGUF no encontrado en %s: %w", cfg.ASRModelPath, err)
+		return nil, fmt.Errorf("ASR GGUF model not found at %s: %w", cfg.ASRModelPath, err)
 	}
 
 	tmpDir, err := os.MkdirTemp("", "acta-asr-*")
@@ -88,21 +88,21 @@ func Transcribe(ctx context.Context, cfg *config.Config, inputPath string, stere
 		leftWav := filepath.Join(tmpDir, "left.wav")
 		rightWav := filepath.Join(tmpDir, "right.wav")
 		if err := splitStereoToMonoWAVs(ctx, inputPath, leftWav, rightWav); err != nil {
-			return nil, fmt.Errorf("error separando canales estéreo: %w", err)
+			return nil, fmt.Errorf("failed to split stereo channels: %w", err)
 		}
 
 		var all []Segment
 		if wavHasSignal(leftWav, -60.0) {
 			segs, err := runCrispSingle(ctx, cfg, leftWav, tmpDir, "left", cfg.SpeakerSelf)
 			if err != nil {
-				return nil, fmt.Errorf("error transcribiendo canal izquierdo (%s): %w", cfg.SpeakerSelf, err)
+				return nil, fmt.Errorf("failed to transcribe left channel (%s): %w", cfg.SpeakerSelf, err)
 			}
 			all = append(all, segs...)
 		}
 		if wavHasSignal(rightWav, -60.0) {
 			segs, err := runCrispSingle(ctx, cfg, rightWav, tmpDir, "right", cfg.SpeakerRemote)
 			if err != nil {
-				return nil, fmt.Errorf("error transcribiendo canal derecho (%s): %w", cfg.SpeakerRemote, err)
+				return nil, fmt.Errorf("failed to transcribe right channel (%s): %w", cfg.SpeakerRemote, err)
 			}
 			all = append(all, segs...)
 		}
@@ -117,7 +117,7 @@ func Transcribe(ctx context.Context, cfg *config.Config, inputPath string, stere
 	} else {
 		monoWav := filepath.Join(tmpDir, "mono.wav")
 		if err := extractMonoWAV(ctx, inputPath, monoWav); err != nil {
-			return nil, fmt.Errorf("error extrayendo audio mono: %w", err)
+			return nil, fmt.Errorf("failed to extract mono audio: %w", err)
 		}
 		segs, err := runCrispSingle(ctx, cfg, monoWav, tmpDir, "mono", "")
 		if err != nil {
@@ -154,17 +154,17 @@ func runCrispSingle(ctx context.Context, cfg *config.Config, wavPath, tmpDir, ta
 	cmd := exec.CommandContext(ctx, bin, args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("crispasr falló (%w): %s", err, truncateTail(string(out), 600))
+		return nil, fmt.Errorf("crispasr failed (%w): %s", err, truncateTail(string(out), 600))
 	}
 
 	jsonPath := outBase + ".json"
 	raw, err := os.ReadFile(jsonPath)
 	if err != nil {
-		return nil, fmt.Errorf("no se generó %s: %w", jsonPath, err)
+		return nil, fmt.Errorf("expected output %s was not created: %w", jsonPath, err)
 	}
 	var parsed crispJSON
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("error parseando JSON de crispasr: %w", err)
+		return nil, fmt.Errorf("failed to parse crispasr JSON output: %w", err)
 	}
 
 	segs := make([]Segment, 0, len(parsed.Transcription))

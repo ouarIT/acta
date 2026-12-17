@@ -25,11 +25,11 @@ import (
 type State string
 
 const (
-	StateWatching      State = "vigilando"
-	StatePreValidation State = "pre_validacion"
-	StateRecording     State = "grabando"
-	StateGracePause    State = "pausa_gracia"
-	StatePausedManual  State = "pausado_manual"
+	StateWatching      State = "watching"
+	StatePreValidation State = "pre_validation"
+	StateRecording     State = "recording"
+	StateGracePause    State = "grace_pause"
+	StatePausedManual  State = "paused_manual"
 )
 
 // StatusResponse is returned by the daemon UNIX socket for `acta status`.
@@ -115,9 +115,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		})
 	}()
 
-	log.Printf("[daemon] iniciado (perfil=%s, salida=%s, apps=%d)",
+	log.Printf("[daemon] started (profile=%s, output=%s, apps=%d)",
 		d.cfg.Profile, d.cfg.OutputDir, len(d.cfg.AllowedApps))
-	d.notifier.Info("daemon-start", "Acta activo", "Vigilando llamadas de videoconferencia automáticamente.", 10*time.Second)
+	d.notifier.Info("daemon-start", "Acta active", "Automatically monitoring video call audio.", 10*time.Second)
 
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
@@ -130,7 +130,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		case snap := <-snapCh:
 			d.handleTick(snap)
 		case <-d.deadAirStopCh:
-			d.finishRecording("auto-cierre por silencio prolongado")
+			d.finishRecording("auto-stop due to prolonged silence")
 		case <-ticker.C:
 			d.handleTick(d.monitor.Current())
 		}
@@ -147,8 +147,8 @@ func (d *Daemon) handleTick(snap pipewire.Snapshot) {
 		if d.pausedUntil != nil && now.After(*d.pausedUntil) {
 			d.pausedUntil = nil
 			d.state = StateWatching
-			log.Printf("[daemon] pausa manual expirada -> vigilando")
-			d.notifier.Info("resume", "Acta reanudado", "Vigilancia automática activa nuevamente.", 5*time.Second)
+			log.Printf("[daemon] manual pause expired -> watching")
+			d.notifier.Info("resume", "Acta resumed", "Automatic call monitoring is active again.", 5*time.Second)
 		}
 		return
 	}
@@ -159,7 +159,7 @@ func (d *Daemon) handleTick(snap pipewire.Snapshot) {
 			d.state = StatePreValidation
 			d.preValSince = now
 			d.activeApp = snap.ActiveApp
-			log.Printf("[daemon] posible llamada detectada (%s); validando %ds...", snap.ActiveApp, d.cfg.DebounceStartSec)
+			log.Printf("[daemon] potential call detected (%s); debouncing for %ds...", snap.ActiveApp, d.cfg.DebounceStartSec)
 		}
 
 	case StatePreValidation:
@@ -179,9 +179,9 @@ func (d *Daemon) handleTick(snap pipewire.Snapshot) {
 			d.lastSource = snap.DefaultSource
 			if d.session != nil {
 				if rotated, err := d.session.RotateIfDevicesChanged(); err != nil {
-					log.Printf("[daemon] error re-enlazando dispositivo: %v", err)
+					log.Printf("[daemon] failed to relink audio device: %v", err)
 				} else if rotated {
-					d.notifier.Info("device-swap", "Cambio de audio detectado", "Re-enlazado automáticamente al nuevo dispositivo en PipeWire.", 15*time.Second)
+					d.notifier.Info("device-swap", "Audio device changed", "Automatically relinked to the new PipeWire device.", 15*time.Second)
 				}
 			}
 		}
@@ -192,23 +192,23 @@ func (d *Daemon) handleTick(snap pipewire.Snapshot) {
 			if d.session != nil {
 				d.session.PauseSegment()
 			}
-			log.Printf("[daemon] flujo de llamada cerrado; ventana de gracia de %ds...", d.cfg.ReconnectGraceSec)
+			log.Printf("[daemon] call stream closed; waiting %ds reconnect grace window...", d.cfg.ReconnectGraceSec)
 		}
 
 	case StateGracePause:
 		if snap.CallActive {
 			if d.session != nil {
 				if err := d.session.ResumeSegment(); err != nil {
-					log.Printf("[daemon] error reanudando segmento tras reconexión: %v", err)
+					log.Printf("[daemon] failed to resume segment after reconnect: %v", err)
 				} else {
 					d.state = StateRecording
-					log.Printf("[daemon] llamada reconectada dentro de la ventana de gracia -> continuando misma sesión")
+					log.Printf("[daemon] call reconnected within grace window -> continuing same session")
 					return
 				}
 			}
 		}
 		if now.Sub(d.graceSince) >= time.Duration(d.cfg.ReconnectGraceSec)*time.Second {
-			d.finishRecordingLocked("fin de llamada")
+			d.finishRecordingLocked("call ended")
 		}
 	}
 }
@@ -226,14 +226,14 @@ func (d *Daemon) startRecordingLocked(snap pipewire.Snapshot) {
 	}
 
 	analyzer := signal.NewAnalyzer(thresholds, func(a signal.Alert) {
-		log.Printf("[signal] ALERTA (%s): %s", a.Kind, a.Message)
+		log.Printf("[signal] ALERT (%s): %s", a.Kind, a.Message)
 		switch a.Kind {
 		case signal.AlertMicDead:
-			d.notifier.Warn("sig-mic-dead", "Sin señal de micrófono", a.Message, 60*time.Second)
+			d.notifier.Warn("sig-mic-dead", "No microphone signal", a.Message, 60*time.Second)
 		case signal.AlertRemoteSilentAtStart:
-			d.notifier.Warn("sig-remote-start", "Sin audio remoto de llamada", a.Message, 60*time.Second)
+			d.notifier.Warn("sig-remote-start", "No remote call audio", a.Message, 60*time.Second)
 		case signal.AlertAsymmetry:
-			d.notifier.Warn("sig-asymmetry", "Posible pérdida de señal en un canal", a.Message, 120*time.Second)
+			d.notifier.Warn("sig-asymmetry", "Possible signal loss on one channel", a.Message, 120*time.Second)
 			d.mu.Lock()
 			sess := d.session
 			d.mu.Unlock()
@@ -241,7 +241,7 @@ func (d *Daemon) startRecordingLocked(snap pipewire.Snapshot) {
 				_, _ = sess.RotateIfDevicesChanged()
 			}
 		case signal.AlertDeadAirTimeout:
-			d.notifier.Info("sig-deadair", "Grabación detenida por inactividad", a.Message, 10*time.Second)
+			d.notifier.Info("sig-deadair", "Recording stopped due to silence", a.Message, 10*time.Second)
 			select {
 			case d.deadAirStopCh <- struct{}{}:
 			default:
@@ -251,8 +251,8 @@ func (d *Daemon) startRecordingLocked(snap pipewire.Snapshot) {
 
 	sess, err := recorder.StartSession(analyzer)
 	if err != nil {
-		log.Printf("[daemon] error iniciando grabación: %v", err)
-		d.notifier.Warn("rec-err", "Error iniciando grabación", err.Error(), 30*time.Second)
+		log.Printf("[daemon] failed to start recording: %v", err)
+		d.notifier.Warn("rec-err", "Failed to start recording", err.Error(), 30*time.Second)
 		d.state = StateWatching
 		return
 	}
@@ -264,13 +264,13 @@ func (d *Daemon) startRecordingLocked(snap pipewire.Snapshot) {
 	d.lastSource = snap.DefaultSource
 
 	if snap.SourceMuted {
-		d.notifier.Warn("preflight-mute", "Grabación iniciada (micrófono muteado)",
-			fmt.Sprintf("Grabando %s, pero tu micrófono aparece muteado en el sistema.", d.activeApp), 30*time.Second)
+		d.notifier.Warn("preflight-mute", "Recording started (microphone muted)",
+			fmt.Sprintf("Recording %s, but your system microphone is currently muted. Run 'acta pause' to disable.", d.activeApp), 30*time.Second)
 	} else {
-		d.notifier.Info("rec-start", "Grabando sesión automáticamente",
-			fmt.Sprintf("Detectada llamada en %s (solo audio, 100%% local).", d.activeApp), 10*time.Second)
+		d.notifier.Info("rec-start", "Recording session automatically",
+			fmt.Sprintf("Call detected in %s (audio-only, 100%% local). Run 'acta pause' to disable.", d.activeApp), 10*time.Second)
 	}
-	log.Printf("[daemon] grabación iniciada para %s", d.activeApp)
+	log.Printf("[daemon] recording started for %s", d.activeApp)
 }
 
 func (d *Daemon) finishRecording(reason string) {
@@ -293,20 +293,20 @@ func (d *Daemon) finishRecordingLocked(reason string) {
 
 	audioPath, dur, err := sess.Finish()
 	if err != nil {
-		log.Printf("[daemon] cierre sin audio válido (%s): %v", reason, err)
+		log.Printf("[daemon] closed without valid audio (%s): %v", reason, err)
 		return
 	}
 	if dur < time.Duration(d.cfg.MinDurationSec)*time.Second {
-		log.Printf("[daemon] sesión corta (%s < %ds) descartada automáticamente (%s)",
+		log.Printf("[daemon] short session (%s < %ds) discarded automatically (%s)",
 			dur.Round(time.Second), d.cfg.MinDurationSec, reason)
 		_ = os.Remove(audioPath)
 		return
 	}
 
-	log.Printf("[daemon] sesión finalizada (%s, duración=%s). Encolando transcripción y acta...",
+	log.Printf("[daemon] session ended (%s, duration=%s). Queuing transcription and minutes...",
 		reason, dur.Round(time.Second))
-	d.notifier.Info("rec-stop", "Sesión finalizada",
-		fmt.Sprintf("Duración: %s. Procesando transcripción y acuerdos en segundo plano...", dur.Round(time.Second)), 5*time.Second)
+	d.notifier.Info("rec-stop", "Session ended",
+		fmt.Sprintf("Duration: %s. Processing transcript and minutes in the background...", dur.Round(time.Second)), 5*time.Second)
 
 	d.worker.Enqueue(pipeline.Job{
 		AudioPath:   audioPath,
@@ -321,7 +321,7 @@ func (d *Daemon) shutdownRecording() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.session != nil {
-		d.finishRecordingLocked("apagado del servicio")
+		d.finishRecordingLocked("service shutdown")
 	}
 }
 
@@ -358,7 +358,7 @@ func (d *Daemon) startIPCServer(ctx context.Context) error {
 
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
-		return fmt.Errorf("no se pudo abrir socket %s: %w", sockPath, err)
+		return fmt.Errorf("failed to open socket %s: %w", sockPath, err)
 	}
 
 	go func() {
@@ -402,14 +402,14 @@ func (d *Daemon) handleIPCConn(conn net.Conn) {
 			if dur, err := time.ParseDuration(req.Duration); err == nil && dur > 0 {
 				until := time.Now().Add(dur)
 				d.pausedUntil = &until
-				resp = IPCResponse{OK: true, Message: fmt.Sprintf("Pausado hasta %s", until.Format("15:04:05"))}
+				resp = IPCResponse{OK: true, Message: fmt.Sprintf("Paused until %s", until.Format("15:04:05"))}
 			} else {
 				d.pausedUntil = nil
-				resp = IPCResponse{OK: true, Message: "Pausado indefinidamente (usa 'acta resume')"}
+				resp = IPCResponse{OK: true, Message: "Paused indefinitely (run 'acta resume' to resume)"}
 			}
 		} else {
 			d.pausedUntil = nil
-			resp = IPCResponse{OK: true, Message: "Pausado indefinidamente (usa 'acta resume')"}
+			resp = IPCResponse{OK: true, Message: "Paused indefinitely (run 'acta resume' to resume)"}
 		}
 		d.mu.Unlock()
 	case "resume":
@@ -419,12 +419,12 @@ func (d *Daemon) handleIPCConn(conn net.Conn) {
 			d.state = StateWatching
 		}
 		d.mu.Unlock()
-		resp = IPCResponse{OK: true, Message: "Vigilancia automática reanudada"}
+		resp = IPCResponse{OK: true, Message: "Automatic call monitoring resumed"}
 	case "stop":
-		d.finishRecording("detenido manualmente por usuario")
-		resp = IPCResponse{OK: true, Message: "Grabación detenida y enviada a procesamiento"}
+		d.finishRecording("manually stopped by user")
+		resp = IPCResponse{OK: true, Message: "Recording stopped and queued for processing"}
 	default:
-		resp = IPCResponse{OK: false, Message: "acción desconocida: " + req.Action}
+		resp = IPCResponse{OK: false, Message: "unknown action: " + req.Action}
 	}
 
 	_ = json.NewEncoder(conn).Encode(resp)
@@ -434,7 +434,7 @@ func (d *Daemon) handleIPCConn(conn net.Conn) {
 func SendIPC(req IPCRequest) (*IPCResponse, error) {
 	conn, err := net.DialTimeout("unix", config.SocketPath(), 2*time.Second)
 	if err != nil {
-		return nil, fmt.Errorf("el demonio 'acta' no parece estar corriendo (%w)", err)
+		return nil, fmt.Errorf("acta daemon does not appear to be running (%w)", err)
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))

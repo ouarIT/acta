@@ -1,0 +1,48 @@
+# Changelog
+
+All notable changes to **`acta`** will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+> **Note (`0.x` pre-1.0):** While `acta` is on `0.x` versions, CLI flags, output filenames, and `~/.config/acta/config.json` fields may change between minor releases without a stability guarantee.
+
+## [Unreleased]
+
+### Added
+- Bilingual English-first / Spanish-secondary support:
+  - English CLI messages, logs, desktop notifications, installer output, and documentation (`README.md`, `AGENTS.md`, `CHANGELOG.md`), with Spanish documentation in `README.es.md`.
+  - Configurable `summary_language` (`en` default, `es` secondary, or `auto`) and `--lang en|es` flag in `acta init` and `deploy/install.sh` to select English (`transcript.md`, `minutes.md`) or Spanish (`transcripcion.md`, `acuerdos.md`) output templates and LLM prompts.
+- Recording consent & responsible-use notice in `README.md` and `README.es.md`, plus explicit `acta pause` reminder in default recording-start notifications.
+- SHA-256 checksum verification and immutable revision pinning for all downloads in `deploy/install.sh` (`CrispASR` release archive and Hugging Face GGUF commits).
+- Hardened installer checks in `deploy/install.sh`: refuses execution as `root`/`sudo`, enforces Linux `x86_64`, validates that all target and temporary paths stay strictly inside `$HOME`, enforces HTTPS/TLS 1.2+ on redirects, verifies `crispasr` shared-library readiness (`libvulkan.so.1`), and performs atomic binary/model installation.
+- Service hardening in `deploy/acta.service` (`NoNewPrivileges=yes`, `UMask=0077`).
+- Expanded `.gitignore` for additional audio/video formats, `.env`, logs, `/dist/`, and local AI agent folders.
+
+### Changed
+- Default configuration language changed to English (`asr_language: "en"`, `summary_language: "en"`, `speaker_self: "Me"`, `speaker_remote: "Participants"`), while preserving automatic fallback to `asr_language` when loading legacy config files without `summary_language`.
+- LLM JSON schema keys standardized to English (`slug`, `title`, `executive_summary`, `action_items`, `topics_discussed`, `agreements`, `open_questions`, `participants`) across both English and Spanish prompts.
+- `acta summarize <folder>` now accepts either `transcript.md` or `transcripcion.md` in existing session folders.
+- `deploy/install.sh` now builds with `-buildvcs=false` for read-only/cross-UID checkouts, restarts `acta.service` on re-install, and degrades gracefully with manual activation instructions when no `systemd --user` session bus is active (e.g., containers or headless SSH).
+
+### Fixed
+- Fixed argument parsing in `deploy/install.sh` when `--profile` is passed without a value.
+- Fixed potential partial/corrupted model files in `deploy/install.sh` by downloading into a temporary directory inside `$HOME/.cache/acta` and verifying SHA-256 before moving into place.
+
+### Removed
+- Removed mutable `/resolve/main/` Hugging Face download URLs and temporary writes to `/tmp` from `deploy/install.sh`.
+
+## [0.1.0] - 2026-12-16
+
+### Added
+- Initial release of `acta` (*Acta, non verba*) as a single-binary, zero-dependency Go CLI and daemon (`CGO_ENABLED=0`) for Linux with PipeWire.
+- Event-driven call detection via `pw-dump -m` with start debounce (`5s`), reconnect grace window (`45s`), short-session discard (`<60s`), and automatic audio device hot-swap relinking.
+- Audio-only stereo `.opus` capture separating Left (local microphone) and Right (remote call monitor) channels.
+- Real-time RMS/dBFS signal telemetry with desktop alerts for muted/dead microphone, silent remote start, prolonged channel asymmetry, and dead-air auto-stop.
+- Decoupled sequential post-session pipeline integrating offline ASR (`CrispASR` + Cohere Transcribe 2 / Nano GGUF) and local OpenAI-compatible LLM summarization (`Ollama`, `vLLM`, `llama-server`), with graceful degradation when no LLM server is reachable.
+- CLI commands: `init`, `doctor`, `daemon`, `status`, `pause`, `resume`, `stop`, `import`, `summarize`, and `version`.
+- `desktop` and `laptop` configuration profiles stored under XDG directories (`~/.config/acta/config.json`).
+- User-level `systemd` unit (`deploy/acta.service`) and automated installer (`deploy/install.sh`).
+
+[Unreleased]: https://github.com/ouarIT/acta/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/ouarIT/acta/releases/tag/v0.1.0

@@ -31,14 +31,15 @@ type Config struct {
 	SpeakerRemote string `json:"speaker_remote"`
 
 	// ASR (CrispASR + Cohere Transcribe 2 / Nano)
-	ASRBinary     string `json:"asr_binary"`
-	ASRBackend    string `json:"asr_backend"`     // "cohere_v2"
-	ASRModelPath  string `json:"asr_model_path"`  // path to GGUF weights
-	ASRGpuBackend string `json:"asr_gpu_backend"` // "vulkan", "cpu", or "auto"
-	ASRLanguage   string `json:"asr_language"`    // ISO-639-1 code, e.g. "es"
-	ASRMode       string `json:"asr_mode"`        // "clean" or "verbatim"
-	ASRThreads    int    `json:"asr_threads"`
-	ASRVADEnabled bool   `json:"asr_vad_enabled"`
+	ASRBinary       string `json:"asr_binary"`
+	ASRBackend      string `json:"asr_backend"`                // "cohere_v2"
+	ASRModelPath    string `json:"asr_model_path"`             // path to GGUF weights
+	ASRGpuBackend   string `json:"asr_gpu_backend"`            // "vulkan", "cpu", or "auto"
+	ASRLanguage     string `json:"asr_language"`               // ISO-639-1 code, e.g. "en" or "es"
+	SummaryLanguage string `json:"summary_language,omitempty"` // "en" (default), "es", or "auto"
+	ASRMode         string `json:"asr_mode"`                   // "clean" or "verbatim"
+	ASRThreads      int    `json:"asr_threads"`
+	ASRVADEnabled   bool   `json:"asr_vad_enabled"`
 
 	// LLM endpoints tried in order (OpenAI-compatible: Ollama, vLLM, llama-server)
 	LLMEndpoints  []LLMEndpoint `json:"llm_endpoints"`
@@ -164,17 +165,18 @@ func DefaultDesktopConfig() *Config {
 		Profile:       "desktop",
 		OutputDir:     defaultOutputDir(),
 		KeepAudio:     true,
-		SpeakerSelf:   "Yo",
-		SpeakerRemote: "Interlocutores",
+		SpeakerSelf:   "Me",
+		SpeakerRemote: "Participants",
 
-		ASRBinary:     "crispasr",
-		ASRBackend:    "cohere_v2",
-		ASRModelPath:  filepath.Join(ModelsDir(), "cohere-transcribe-2-q6_k.gguf"),
-		ASRGpuBackend: "vulkan",
-		ASRLanguage:   "es",
-		ASRMode:       "clean",
-		ASRThreads:    8,
-		ASRVADEnabled: true,
+		ASRBinary:       "crispasr",
+		ASRBackend:      "cohere_v2",
+		ASRModelPath:    filepath.Join(ModelsDir(), "cohere-transcribe-2-q6_k.gguf"),
+		ASRGpuBackend:   "vulkan",
+		ASRLanguage:     "en",
+		SummaryLanguage: "en",
+		ASRMode:         "clean",
+		ASRThreads:      8,
+		ASRVADEnabled:   true,
 
 		LLMEndpoints: []LLMEndpoint{
 			{
@@ -225,6 +227,38 @@ func DefaultLaptopConfig() *Config {
 	return cfg
 }
 
+// ApplyLanguage configures language-sensitive defaults (ASR language, summary language, speaker labels).
+// Built-in presets: "en" (primary/default) and "es" (secondary).
+func (c *Config) ApplyLanguage(lang string) error {
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "", "en":
+		c.ASRLanguage = "en"
+		c.SummaryLanguage = "en"
+		c.SpeakerSelf = "Me"
+		c.SpeakerRemote = "Participants"
+	case "es":
+		c.ASRLanguage = "es"
+		c.SummaryLanguage = "es"
+		c.SpeakerSelf = "Yo"
+		c.SpeakerRemote = "Interlocutores"
+	default:
+		return fmt.Errorf("unsupported language %q (use 'en' or 'es')", lang)
+	}
+	return nil
+}
+
+// EffectiveSummaryLanguage returns the resolved language code for LLM summaries and generated Markdown.
+func (c *Config) EffectiveSummaryLanguage() string {
+	lang := strings.ToLower(strings.TrimSpace(c.SummaryLanguage))
+	if lang != "" && lang != "auto" {
+		return lang
+	}
+	if asrLang := strings.ToLower(strings.TrimSpace(c.ASRLanguage)); asrLang != "" {
+		return asrLang
+	}
+	return "en"
+}
+
 // Load reads config from disk, or returns DefaultDesktopConfig if it does not exist yet.
 func Load(path string) (*Config, error) {
 	if path == "" {
@@ -235,11 +269,15 @@ func Load(path string) (*Config, error) {
 		if os.IsNotExist(err) {
 			return DefaultDesktopConfig(), nil
 		}
-		return nil, fmt.Errorf("error leyendo config %s: %w", path, err)
+		return nil, fmt.Errorf("failed to read config %s: %w", path, err)
 	}
 	cfg := DefaultDesktopConfig()
+	cfg.SummaryLanguage = ""
 	if err := json.Unmarshal(data, cfg); err != nil {
-		return nil, fmt.Errorf("error parseando config %s: %w", path, err)
+		return nil, fmt.Errorf("failed to parse config %s: %w", path, err)
+	}
+	if cfg.SummaryLanguage == "" {
+		cfg.SummaryLanguage = cfg.EffectiveSummaryLanguage()
 	}
 	cfg.OutputDir = ExpandPath(cfg.OutputDir)
 	cfg.ASRModelPath = ExpandPath(cfg.ASRModelPath)
@@ -252,7 +290,7 @@ func Save(cfg *Config, path string) error {
 		path = ConfigPath()
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("error creando directorio de config: %w", err)
+		return fmt.Errorf("failed to create config directory: %w", err)
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {

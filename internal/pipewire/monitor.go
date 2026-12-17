@@ -85,7 +85,7 @@ func (m *Monitor) Run(ctx context.Context, onChange func(Snapshot)) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		log.Printf("[pipewire] pw-dump -m terminó (%v); reintentando en 2s...", err)
+		log.Printf("[pipewire] pw-dump -m exited (%v); retrying in 2s...", err)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -114,7 +114,7 @@ func (m *Monitor) runOnce(ctx context.Context, onChange func(Snapshot)) error {
 		if err := dec.Decode(&batch); err != nil {
 			_ = cmd.Wait()
 			if err == io.EOF {
-				return fmt.Errorf("EOF en pw-dump")
+				return fmt.Errorf("EOF from pw-dump")
 			}
 			return err
 		}
