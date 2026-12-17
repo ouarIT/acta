@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ouarIT/acta/internal/config"
 )
@@ -74,14 +75,71 @@ Analiza ÚNICAMENTE la transcripción proporcionada. REGLAS ESTRICTAS:
   "participants": ["Nombre o rol mencionado y su contexto breve"]
 }`
 
+const reducePromptEN = `You are a meeting minutes assistant writing in English.
+You are given partial structured JSON summaries extracted sequentially from chunks of a long meeting transcript.
+Consolidate them into ONE cohesive, deduplicated final meeting summary. STRICT RULES:
+1. Preserve all concrete action items, agreements, topics, open questions, and participants mentioned across ALL chunks without dropping anything important.
+2. Deduplicate overlapping items across adjacent chunks.
+3. Do NOT invent names, numbers, dates, or commitments that do not appear in the chunk summaries.
+4. Respond EXCLUSIVELY with a valid JSON object (no extra text or markdown fences) with these exact keys:
+{
+  "slug": "short-kebab-case-topic-max-5-words-ascii",
+  "title": "Clear and concise session title",
+  "executive_summary": "Objective 3 to 5 line summary covering the entire meeting.",
+  "action_items": ["Concrete action item or task with owner if mentioned"],
+  "topics_discussed": ["Key topic, situation, or point discussed"],
+  "agreements": ["Agreement, decision, or defined next step"],
+  "open_questions": ["Question, dependency, or unresolved item to confirm"],
+  "participants": ["Mentioned name or role and brief context"]
+}`
+
+const reducePromptES = `Eres un asistente de redacción de actas de reunión en español.
+Recibirás resúmenes parciales en formato JSON extraídos secuencialmente de bloques de una transcripción larga.
+Consolídalos en UN SOLO resumen final coherente y sin duplicados. REGLAS ESTRICTAS:
+1. Conserva todas las acciones concretas, acuerdos, temas, dudas y participantes mencionados en TODOS los bloques sin omitir información relevante.
+2. Elimina duplicados causados por el solape entre bloques contiguos.
+3. NO inventes nombres, cifras, fechas ni compromisos que no aparezcan en los resúmenes parciales.
+4. Responde EXCLUSIVAMENTE con un objeto JSON válido (sin texto adicional ni bloques markdown), escribiendo los valores en español pero usando EXACTAMENTE estas claves JSON:
+{
+  "slug": "tema-corto-kebab-case-max-5-palabras-sin-acentos",
+  "title": "Título claro y conciso de la sesión",
+  "executive_summary": "Resumen objetivo en 3 a 5 líneas cubriendo toda la reunión.",
+  "action_items": ["Acción o tarea concreta con responsable si se mencionó"],
+  "topics_discussed": ["Tema, situación o punto clave discutido"],
+  "agreements": ["Acuerdo, decisión o siguiente paso definido"],
+  "open_questions": ["Duda, dependencia o punto pendiente por confirmar"],
+  "participants": ["Nombre o rol mencionado y su contexto breve"]
+}`
+
 func promptsForLanguage(lang string) (system string, userPrefix string) {
-	switch strings.ToLower(strings.TrimSpace(lang)) {
+	switch config.NormalizeLanguageCode(lang) {
 	case "es":
 		return systemPromptES, "Transcripción de la sesión:\n\n"
 	case "", "en":
 		return systemPromptEN, "Session transcript:\n\n"
 	default:
 		return systemPromptEN + "\n\nWrite all JSON string values in language code '" + lang + "' while keeping the JSON keys exactly as shown.", "Session transcript:\n\n"
+	}
+}
+
+func chunkPromptsForLanguage(lang string, index, total int) (system string, userPrefix string) {
+	sys, _ := promptsForLanguage(lang)
+	switch config.NormalizeLanguageCode(lang) {
+	case "es":
+		return sys, fmt.Sprintf("Bloque %d de %d de la transcripción (extrae todos los temas, acciones, acuerdos, dudas y participantes de este bloque):\n\n", index, total)
+	default:
+		return sys, fmt.Sprintf("Transcript chunk %d of %d (extract all topics, action items, agreements, open questions, and participants from this chunk):\n\n", index, total)
+	}
+}
+
+func reducePromptsForLanguage(lang string) (system string, userPrefix string) {
+	switch config.NormalizeLanguageCode(lang) {
+	case "es":
+		return reducePromptES, "Resúmenes parciales de los bloques de la reunión:\n\n"
+	case "", "en":
+		return reducePromptEN, "Partial summaries from meeting chunks:\n\n"
+	default:
+		return reducePromptEN + "\n\nWrite all JSON string values in language code '" + lang + "' while keeping the JSON keys exactly as shown.", "Partial summaries from meeting chunks:\n\n"
 	}
 }
 
@@ -128,30 +186,31 @@ func ProbeEndpoints(ctx context.Context, endpoints []config.LLMEndpoint) []Endpo
 	return out
 }
 
-// Summarize sends the transcript to the first reachable local/LAN LLM endpoint.
+// Summarize sends the transcript to the first reachable local/LAN LLM endpoint
+// using the statically resolved language from cfg.
 func Summarize(ctx context.Context, cfg *config.Config, transcript string) (*Summary, error) {
+	return SummarizeWithLanguage(ctx, cfg, transcript, cfg.EffectiveSummaryLanguage())
+}
+
+// SummarizeWithLanguage sends the transcript to the first reachable local/LAN LLM endpoint
+// using the specified language (falling back to cfg.EffectiveSummaryLanguage() if empty or "auto").
+// Long transcripts exceeding cfg.LLMMaxChars are processed via chunked map-reduce synthesis
+// so no middle content is dropped.
+func SummarizeWithLanguage(ctx context.Context, cfg *config.Config, transcript, lang string) (*Summary, error) {
 	if len(cfg.LLMEndpoints) == 0 {
 		return nil, fmt.Errorf("no LLM endpoints configured")
 	}
 	timeout := time.Duration(max(30, cfg.LLMTimeoutSec)) * time.Second
 	probeClient := &http.Client{Timeout: 3 * time.Second}
 	callClient := &http.Client{Timeout: timeout}
-	lang := cfg.EffectiveSummaryLanguage()
+	resolvedLang := cfg.ResolveSummaryLanguage(lang)
 
-	text := transcript
 	maxChars := cfg.LLMMaxChars
 	if maxChars <= 0 {
 		maxChars = 20000
 	}
-	if len(text) > maxChars {
-		head := int(float64(maxChars) * 0.55)
-		tail := maxChars - head
-		omitted := "\n\n[... middle section omitted due to context length limit ...]\n\n"
-		if lang == "es" {
-			omitted = "\n\n[... fragmento intermedio omitido por longitud de contexto ...]\n\n"
-		}
-		text = text[:head] + omitted + text[len(text)-tail:]
-	}
+	overlap := min(maxChars/10, 1000)
+	chunks := splitTranscriptChunks(transcript, maxChars, overlap)
 
 	var lastErr error
 	for _, ep := range cfg.LLMEndpoints {
@@ -160,7 +219,18 @@ func Summarize(ctx context.Context, cfg *config.Config, transcript string) (*Sum
 			lastErr = fmt.Errorf("%s (%s): %w", ep.Name, ep.BaseURL, err)
 			continue
 		}
-		summary, err := callEndpoint(ctx, callClient, ep, model, lang, text)
+
+		var summary *Summary
+		if len(chunks) <= 1 {
+			sysPrompt, userPrefix := promptsForLanguage(resolvedLang)
+			content := transcript
+			if len(chunks) == 1 {
+				content = chunks[0]
+			}
+			summary, err = callEndpoint(ctx, callClient, ep, model, sysPrompt, userPrefix+content)
+		} else {
+			summary, err = summarizeMapReduce(ctx, callClient, ep, model, resolvedLang, chunks, maxChars)
+		}
 		if err != nil {
 			lastErr = fmt.Errorf("%s (%s): %w", ep.Name, ep.BaseURL, err)
 			continue
@@ -171,6 +241,139 @@ func Summarize(ctx context.Context, cfg *config.Config, transcript string) (*Sum
 		return summary, nil
 	}
 	return nil, fmt.Errorf("no local LLM server responded: %w", lastErr)
+}
+
+func summarizeMapReduce(ctx context.Context, client *http.Client, ep config.LLMEndpoint, model, lang string, chunks []string, maxChars int) (*Summary, error) {
+	partials := make([]*Summary, 0, len(chunks))
+	for i, chunk := range chunks {
+		sysPrompt, userPrefix := chunkPromptsForLanguage(lang, i+1, len(chunks))
+		part, err := callEndpoint(ctx, client, ep, model, sysPrompt, userPrefix+chunk)
+		if err != nil {
+			return nil, fmt.Errorf("chunk %d/%d failed: %w", i+1, len(chunks), err)
+		}
+		partials = append(partials, part)
+	}
+	return reduceSummaries(ctx, client, ep, model, lang, partials, maxChars, 0)
+}
+
+func reduceSummaries(ctx context.Context, client *http.Client, ep config.LLMEndpoint, model, lang string, partials []*Summary, maxChars, depth int) (*Summary, error) {
+	if len(partials) == 1 {
+		return partials[0], nil
+	}
+	combined := formatPartialSummaries(partials)
+	sysPrompt, userPrefix := reducePromptsForLanguage(lang)
+	if len([]rune(combined)) <= maxChars || depth >= 3 || len(partials) <= 2 {
+		input := combined
+		if r := []rune(input); len(r) > maxChars {
+			input = string(r[:maxChars])
+		}
+		return callEndpoint(ctx, client, ep, model, sysPrompt, userPrefix+input)
+	}
+
+	// Group partials into batches that fit comfortably within maxChars and reduce hierarchically.
+	var nextLevel []*Summary
+	var batch []*Summary
+	batchChars := 0
+	for _, p := range partials {
+		entry := formatPartialSummaries([]*Summary{p})
+		entryLen := len([]rune(entry))
+		if len(batch) > 0 && batchChars+entryLen > maxChars {
+			reduced, err := reduceSummaries(ctx, client, ep, model, lang, batch, maxChars, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			nextLevel = append(nextLevel, reduced)
+			batch = nil
+			batchChars = 0
+		}
+		batch = append(batch, p)
+		batchChars += entryLen
+	}
+	if len(batch) > 0 {
+		reduced, err := reduceSummaries(ctx, client, ep, model, lang, batch, maxChars, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		nextLevel = append(nextLevel, reduced)
+	}
+	return reduceSummaries(ctx, client, ep, model, lang, nextLevel, maxChars, depth+1)
+}
+
+func formatPartialSummaries(partials []*Summary) string {
+	var b strings.Builder
+	for i, p := range partials {
+		data, err := json.Marshal(p)
+		if err != nil {
+			continue
+		}
+		fmt.Fprintf(&b, "Chunk %d:\n%s\n\n", i+1, string(data))
+	}
+	return b.String()
+}
+
+// splitTranscriptChunks splits transcript into UTF-8 safe chunks of at most maxChars runes
+// with a small overlap between consecutive chunks, preferring newline or whitespace boundaries.
+func splitTranscriptChunks(transcript string, maxChars, overlap int) []string {
+	runes := []rune(transcript)
+	if maxChars <= 0 || len(runes) <= maxChars {
+		return []string{transcript}
+	}
+	if overlap < 0 {
+		overlap = 0
+	}
+	if overlap >= maxChars/2 {
+		overlap = maxChars / 4
+	}
+
+	var chunks []string
+	start := 0
+	for start < len(runes) {
+		end := start + maxChars
+		if end >= len(runes) {
+			chunks = append(chunks, string(runes[start:]))
+			break
+		}
+
+		// Prefer splitting at a newline or whitespace within the last 20% of the chunk.
+		searchFloor := start + (maxChars * 4 / 5)
+		if searchFloor < start+1 {
+			searchFloor = start + 1
+		}
+		splitAt := end
+		for i := end; i > searchFloor; i-- {
+			if runes[i-1] == '\n' {
+				splitAt = i
+				break
+			}
+		}
+		if splitAt == end {
+			for i := end; i > searchFloor; i-- {
+				if unicode.IsSpace(runes[i-1]) {
+					splitAt = i
+					break
+				}
+			}
+		}
+
+		chunks = append(chunks, string(runes[start:splitAt]))
+
+		nextStart := splitAt - overlap
+		if nextStart <= start {
+			nextStart = splitAt
+		}
+		// Align overlap start to a clean line/word boundary forward if close by.
+		if nextStart > start && nextStart < splitAt {
+			limit := min(nextStart+80, splitAt)
+			for i := nextStart; i < limit; i++ {
+				if runes[i] == '\n' && i+1 < splitAt {
+					nextStart = i + 1
+					break
+				}
+			}
+		}
+		start = nextStart
+	}
+	return chunks
 }
 
 func discoverModel(ctx context.Context, client *http.Client, ep config.LLMEndpoint) (string, error) {
@@ -203,14 +406,13 @@ func discoverModel(ctx context.Context, client *http.Client, ep config.LLMEndpoi
 	return mr.Data[0].ID, nil
 }
 
-func callEndpoint(ctx context.Context, client *http.Client, ep config.LLMEndpoint, model, lang, transcript string) (*Summary, error) {
-	sysPrompt, userPrefix := promptsForLanguage(lang)
+func callEndpoint(ctx context.Context, client *http.Client, ep config.LLMEndpoint, model, sysPrompt, userContent string) (*Summary, error) {
 	payload := chatRequest{
 		Model:       model,
 		Temperature: 0.1,
 		Messages: []chatMessage{
 			{Role: "system", Content: sysPrompt},
-			{Role: "user", Content: userPrefix + transcript},
+			{Role: "user", Content: userContent},
 		},
 	}
 	body, err := json.Marshal(payload)

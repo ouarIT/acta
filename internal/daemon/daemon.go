@@ -95,6 +95,7 @@ func New(cfg *config.Config) *Daemon {
 // Run starts the daemon loop, PipeWire watcher, worker queue, and UNIX IPC server.
 func (d *Daemon) Run(ctx context.Context) error {
 	d.worker.Start(ctx)
+	d.recoverSpoolOrphans()
 
 	if err := d.startIPCServer(ctx); err != nil {
 		return err
@@ -134,6 +135,33 @@ func (d *Daemon) Run(ctx context.Context) error {
 		case <-ticker.C:
 			d.handleTick(d.monitor.Current())
 		}
+	}
+}
+
+func (d *Daemon) recoverSpoolOrphans() {
+	recovered, warnings := recorder.RecoverOrphans(config.SpoolDir())
+	for _, w := range warnings {
+		log.Printf("[daemon] spool warning: %s", w)
+	}
+	if len(warnings) > 0 && len(recovered) == 0 {
+		d.notifier.Warn("spool-warn", "Unrecovered spool files detected",
+			fmt.Sprintf("Found %d spool warning(s) in %s. Check logs to inspect.", len(warnings), config.SpoolDir()), 10*time.Second)
+	}
+	if len(recovered) == 0 {
+		return
+	}
+	log.Printf("[daemon] recovered %d interrupted recording(s) from %s; queuing for post-processing...",
+		len(recovered), config.SpoolDir())
+	d.notifier.Warn("spool-recover", "Recovered interrupted recording",
+		fmt.Sprintf("Found %d interrupted session(s) in spool. Queuing transcription now.", len(recovered)), 10*time.Second)
+	for _, rec := range recovered {
+		d.worker.Enqueue(pipeline.Job{
+			AudioPath:   rec.AudioPath,
+			AppName:     "recovered",
+			StartedAt:   rec.StartedAt,
+			StereoSplit: true,
+			DeleteSrc:   true,
+		})
 	}
 }
 

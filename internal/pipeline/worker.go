@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -136,15 +137,16 @@ func (w *Worker) ProcessNow(ctx context.Context, job Job) (string, error) {
 		return "", fmt.Errorf("transcript is empty (no detectable speech)")
 	}
 
-	log.Printf("[pipeline] transcript ready (%d segments in %s). Generating local minutes...",
-		len(asrRes.Segments), asrRes.Elapsed.Round(time.Millisecond))
+	resolvedLang := w.cfg.ResolveSummaryLanguage(asrRes.Language)
+	log.Printf("[pipeline] transcript ready (%d segments in %s, lang=%s). Generating local minutes...",
+		len(asrRes.Segments), asrRes.Elapsed.Round(time.Millisecond), resolvedLang)
 
-	sum, llmErr := llm.Summarize(ctx, w.cfg, transcriptBody)
+	sum, llmErr := llm.SummarizeWithLanguage(ctx, w.cfg, transcriptBody, resolvedLang)
 	if llmErr != nil {
 		log.Printf("[pipeline] warning: local LLM unavailable (%v). Full transcript will still be saved.", llmErr)
 	}
 
-	names := resolveDocNames(w.cfg.EffectiveSummaryLanguage())
+	names := resolveDocNames(resolvedLang)
 
 	slug := "session"
 	if names.isSpanish {
@@ -174,18 +176,25 @@ func (w *Worker) ProcessNow(ctx context.Context, job Job) (string, error) {
 		return "", err
 	}
 
-	minutesDoc := renderMinutesFile(job, sum, llmErr, names)
-	if err := os.WriteFile(filepath.Join(outDir, names.minutes), []byte(minutesDoc), 0o644); err != nil {
-		return "", err
+	// Only write minutes.md / acuerdos.md when an LLM generated a real summary (no empty placeholder file).
+	if sum != nil {
+		minutesDoc := renderMinutesFile(job, sum, nil, names)
+		if err := os.WriteFile(filepath.Join(outDir, names.minutes), []byte(minutesDoc), 0o644); err != nil {
+			return "", err
+		}
 	}
 
 	if job.DeleteSrc {
 		if w.cfg.KeepAudio {
 			audioDir := filepath.Join(outDir, "audio")
 			if err := os.MkdirAll(audioDir, 0o755); err == nil {
-				dst := filepath.Join(audioDir, names.audioBase+filepath.Ext(job.AudioPath))
-				if err := moveFile(job.AudioPath, dst); err != nil {
-					log.Printf("[pipeline] warning: failed to move audio to %s: %v", dst, err)
+				ext := filepath.Ext(job.AudioPath)
+				if w.cfg.ArchiveAudioMono || ext == "" {
+					ext = ".opus"
+				}
+				dst := filepath.Join(audioDir, names.audioBase+ext)
+				if err := archiveAudio(ctx, job.AudioPath, dst, w.cfg.ArchiveAudioMono); err != nil {
+					log.Printf("[pipeline] warning: failed to archive audio to %s: %v", dst, err)
 				}
 			}
 		} else {
@@ -198,7 +207,8 @@ func (w *Worker) ProcessNow(ctx context.Context, job Job) (string, error) {
 
 // SummarizeFolder re-runs local LLM summarization on an already-transcribed folder.
 func SummarizeFolder(ctx context.Context, cfg *config.Config, folder string) error {
-	names := resolveDocNames(cfg.EffectiveSummaryLanguage())
+	staticLang := cfg.EffectiveSummaryLanguage()
+	names := resolveDocNames(staticLang)
 	candidates := []string{names.transcript, "transcript.md", "transcripcion.md"}
 	var transcriptPath string
 	var raw []byte
@@ -216,13 +226,25 @@ func SummarizeFolder(ctx context.Context, cfg *config.Config, folder string) err
 	if transcriptPath == "" {
 		return fmt.Errorf("failed to read transcript.md or transcripcion.md in %s: %w", folder, readErr)
 	}
+
+	resolvedLang := staticLang
+	if strings.EqualFold(strings.TrimSpace(cfg.SummaryLanguage), "auto") {
+		if detected := detectLangFromTranscriptHeader(string(raw), filepath.Base(transcriptPath)); detected != "" {
+			resolvedLang = cfg.ResolveSummaryLanguage(detected)
+		}
+	}
+	names = resolveDocNames(resolvedLang)
 	if filepath.Base(transcriptPath) == "transcripcion.md" && !names.isSpanish {
 		if _, err := os.Stat(filepath.Join(folder, "transcript.md")); err != nil {
 			names.transcript = "transcripcion.md"
 		}
+	} else if filepath.Base(transcriptPath) == "transcript.md" && names.isSpanish {
+		if _, err := os.Stat(filepath.Join(folder, "transcripcion.md")); err != nil {
+			names.transcript = "transcript.md"
+		}
 	}
 
-	sum, err := llm.Summarize(ctx, cfg, string(raw))
+	sum, err := llm.SummarizeWithLanguage(ctx, cfg, string(raw), resolvedLang)
 	if err != nil {
 		return err
 	}
@@ -231,8 +253,26 @@ func SummarizeFolder(ctx context.Context, cfg *config.Config, folder string) err
 	if err := os.WriteFile(filepath.Join(folder, names.minutes), []byte(minutesDoc), 0o644); err != nil {
 		return err
 	}
-	readmeDoc := renderReadmeFile(job, &asr.Result{Model: filepath.Base(cfg.ASRModelPath), Language: cfg.ASRLanguage}, sum, nil, cfg, names)
+	readmeDoc := renderReadmeFile(job, &asr.Result{Model: filepath.Base(cfg.ASRModelPath), Language: resolvedLang}, sum, nil, cfg, names)
 	return os.WriteFile(filepath.Join(folder, "README.md"), []byte(readmeDoc), 0o644)
+}
+
+func detectLangFromTranscriptHeader(content, filename string) string {
+	for _, marker := range []string{"language `", "idioma `"} {
+		if idx := strings.Index(content, marker); idx != -1 {
+			rest := content[idx+len(marker):]
+			if end := strings.IndexByte(rest, '`'); end > 0 {
+				lang := config.NormalizeLanguageCode(rest[:end])
+				if lang != "" && lang != "auto" {
+					return lang
+				}
+			}
+		}
+	}
+	if filename == "transcripcion.md" {
+		return "es"
+	}
+	return ""
 }
 
 func renderTranscriptFile(job Job, res *asr.Result, body string, names docNames) string {
@@ -286,7 +326,9 @@ func renderReadmeFile(job Job, res *asr.Result, sum *llm.Summary, llmErr error, 
 		}
 
 		b.WriteString("\n## Archivos\n")
-		fmt.Fprintf(&b, "- `%s` — Acciones, temas tratados, acuerdos y pendientes.\n", names.minutes)
+		if sum != nil {
+			fmt.Fprintf(&b, "- `%s` — Acciones, temas tratados, acuerdos y pendientes.\n", names.minutes)
+		}
 		fmt.Fprintf(&b, "- `%s` — Transcripción completa con marcas de tiempo.\n", names.transcript)
 
 		if sum != nil && sum.ExecutiveSummary != "" {
@@ -320,7 +362,9 @@ func renderReadmeFile(job Job, res *asr.Result, sum *llm.Summary, llmErr error, 
 	}
 
 	b.WriteString("\n## Files\n")
-	fmt.Fprintf(&b, "- `%s` — Action items, topics discussed, agreements, and open questions.\n", names.minutes)
+	if sum != nil {
+		fmt.Fprintf(&b, "- `%s` — Action items, topics discussed, agreements, and open questions.\n", names.minutes)
+	}
 	fmt.Fprintf(&b, "- `%s` — Full timestamped transcript.\n", names.transcript)
 
 	if sum != nil && sum.ExecutiveSummary != "" {
@@ -438,6 +482,31 @@ func renderMinutesFile(job Job, sum *llm.Summary, llmErr error, names docNames) 
 	}
 
 	return b.String()
+}
+
+// archiveAudio moves src to dst, or mixes it down to centered mono Opus when mono is true.
+// If mono conversion fails, it falls back to preserving the original stereo file so audio is never lost.
+func archiveAudio(ctx context.Context, src, dst string, mono bool) error {
+	if !mono {
+		return moveFile(src, dst)
+	}
+	tmpDst := dst + ".tmp.opus"
+	cmd := exec.CommandContext(ctx, "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+		"-i", src, "-vn", "-ac", "1", "-c:a", "libopus", "-b:a", "48k", "-ar", "48000", tmpDst)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		_ = os.Remove(tmpDst)
+		log.Printf("[pipeline] warning: mono downmix failed (%v: %s); keeping original stereo audio", err, strings.TrimSpace(string(out)))
+		fallbackDst := dst
+		if srcExt := filepath.Ext(src); srcExt != "" && srcExt != filepath.Ext(dst) {
+			fallbackDst = strings.TrimSuffix(dst, filepath.Ext(dst)) + srcExt
+		}
+		return moveFile(src, fallbackDst)
+	}
+	if err := os.Rename(tmpDst, dst); err != nil {
+		_ = os.Remove(tmpDst)
+		return err
+	}
+	return os.Remove(src)
 }
 
 func moveFile(src, dst string) error {

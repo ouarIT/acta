@@ -10,18 +10,27 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/ouarIT/acta/internal/config"
 	"github.com/ouarIT/acta/internal/pipewire"
 	"github.com/ouarIT/acta/internal/signal"
 )
 
+// OrphanRecording represents an interrupted recording recovered from the persistent spool.
+type OrphanRecording struct {
+	AudioPath string
+	StartedAt time.Time
+}
+
 // Session manages a multi-segment stereo audio capture (Left=Mic, Right=Call Monitor)
 // with live PCM signal monitoring and seamless device hot-swap support.
 type Session struct {
+	spoolDir string
 	workDir  string
 	analyzer *signal.Analyzer
 	started  time.Time
@@ -36,13 +45,22 @@ type Session struct {
 	active    bool
 }
 
-// StartSession initializes a new stereo capture session using the current PipeWire defaults.
+// StartSession initializes a new stereo capture session using the persistent XDG spool directory.
 func StartSession(analyzer *signal.Analyzer) (*Session, error) {
-	workDir, err := os.MkdirTemp("", "acta-rec-*")
+	return StartSessionInDir(config.SpoolDir(), analyzer)
+}
+
+// StartSessionInDir initializes a new stereo capture session inside the given spool directory.
+func StartSessionInDir(spoolDir string, analyzer *signal.Analyzer) (*Session, error) {
+	if err := os.MkdirAll(spoolDir, 0o700); err != nil {
+		return nil, fmt.Errorf("failed to create spool directory %s: %w", spoolDir, err)
+	}
+	workDir, err := os.MkdirTemp(spoolDir, "rec-*")
 	if err != nil {
 		return nil, err
 	}
 	s := &Session{
+		spoolDir: spoolDir,
 		workDir:  workDir,
 		analyzer: analyzer,
 		started:  time.Now(),
@@ -221,7 +239,16 @@ func (s *Session) Finish() (string, time.Duration, error) {
 		return "", elapsed, fmt.Errorf("no valid audio segments were recorded")
 	}
 
-	finalPath := filepath.Join(os.TempDir(), fmt.Sprintf("acta-session-%d.opus", time.Now().UnixNano()))
+	spoolDir := s.spoolDir
+	if spoolDir == "" {
+		spoolDir = config.SpoolDir()
+	}
+	if err := os.MkdirAll(spoolDir, 0o700); err != nil {
+		_ = os.RemoveAll(s.workDir)
+		return "", elapsed, err
+	}
+
+	finalPath := filepath.Join(spoolDir, fmt.Sprintf("session-%d.opus", time.Now().UnixNano()))
 	if len(valid) == 1 {
 		if err := copyOrMove(valid[0], finalPath); err != nil {
 			_ = os.RemoveAll(s.workDir)
@@ -231,24 +258,130 @@ func (s *Session) Finish() (string, time.Duration, error) {
 		return finalPath, elapsed, nil
 	}
 
-	listPath := filepath.Join(s.workDir, "concat.txt")
+	if err := concatSegments(s.workDir, valid, finalPath); err != nil {
+		_ = os.RemoveAll(s.workDir)
+		return "", elapsed, err
+	}
+	_ = os.RemoveAll(s.workDir)
+	return finalPath, elapsed, nil
+}
+
+func concatSegments(workDir string, valid []string, finalPath string) error {
+	listPath := filepath.Join(workDir, "concat.txt")
 	var listContent strings.Builder
 	for _, p := range valid {
 		fmt.Fprintf(&listContent, "file '%s'\n", strings.ReplaceAll(p, "'", "'\\''"))
 	}
-	if err := os.WriteFile(listPath, []byte(listContent.String()), 0o644); err != nil {
-		_ = os.RemoveAll(s.workDir)
-		return "", elapsed, err
+	if err := os.WriteFile(listPath, []byte(listContent.String()), 0o600); err != nil {
+		return err
 	}
 
 	cmd := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
 		"-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", finalPath)
 	out, err := cmd.CombinedOutput()
-	_ = os.RemoveAll(s.workDir)
 	if err != nil {
-		return "", elapsed, fmt.Errorf("failed to concatenate segments (%w): %s", err, string(out))
+		return fmt.Errorf("failed to concatenate segments (%w): %s", err, string(out))
 	}
-	return finalPath, elapsed, nil
+	return nil
+}
+
+// RecoverOrphans scans spoolDir for interrupted recordings (orphan rec-* segment dirs
+// or unprocessed session-*.opus files) left behind by a crash or power loss.
+// Empty/tiny residues are removed; recoverable segments are consolidated into session-*.opus files.
+func RecoverOrphans(spoolDir string) (recovered []OrphanRecording, warnings []string) {
+	entries, err := os.ReadDir(spoolDir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			warnings = append(warnings, fmt.Sprintf("cannot inspect spool directory %s: %v", spoolDir, err))
+		}
+		return nil, warnings
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
+
+	for _, entry := range entries {
+		name := entry.Name()
+		fullPath := filepath.Join(spoolDir, name)
+
+		if !entry.IsDir() && strings.HasPrefix(name, "session-") && strings.HasSuffix(name, ".opus") {
+			info, err := entry.Info()
+			if err != nil {
+				continue
+			}
+			if info.Size() <= 512 {
+				_ = os.Remove(fullPath)
+				continue
+			}
+			recovered = append(recovered, OrphanRecording{
+				AudioPath: fullPath,
+				StartedAt: info.ModTime(),
+			})
+			continue
+		}
+
+		if entry.IsDir() && strings.HasPrefix(name, "rec-") {
+			segEntries, err := os.ReadDir(fullPath)
+			if err != nil {
+				warnings = append(warnings, fmt.Sprintf("cannot read orphan spool directory %s: %v", fullPath, err))
+				continue
+			}
+			sort.Slice(segEntries, func(i, j int) bool {
+				return segEntries[i].Name() < segEntries[j].Name()
+			})
+
+			var valid []string
+			var earliest time.Time
+			for _, se := range segEntries {
+				if se.IsDir() || !strings.HasPrefix(se.Name(), "seg_") || !strings.HasSuffix(se.Name(), ".opus") {
+					continue
+				}
+				info, err := se.Info()
+				if err != nil || info.Size() <= 512 {
+					continue
+				}
+				valid = append(valid, filepath.Join(fullPath, se.Name()))
+				if earliest.IsZero() || info.ModTime().Before(earliest) {
+					earliest = info.ModTime()
+				}
+			}
+
+			if len(valid) == 0 {
+				_ = os.RemoveAll(fullPath)
+				continue
+			}
+			if earliest.IsZero() {
+				earliest = time.Now()
+			}
+
+			finalPath := filepath.Join(spoolDir, fmt.Sprintf("session-recovered-%d.opus", time.Now().UnixNano()))
+			if len(valid) == 1 {
+				if err := copyOrMove(valid[0], finalPath); err != nil {
+					warnings = append(warnings, fmt.Sprintf("failed to recover orphan segment in %s: %v", fullPath, err))
+					continue
+				}
+				_ = os.RemoveAll(fullPath)
+				recovered = append(recovered, OrphanRecording{
+					AudioPath: finalPath,
+					StartedAt: earliest,
+				})
+				continue
+			}
+
+			if err := concatSegments(fullPath, valid, finalPath); err != nil {
+				warnings = append(warnings, fmt.Sprintf("orphan segments left intact in %s (manual recovery needed): %v", fullPath, err))
+				continue
+			}
+			_ = os.RemoveAll(fullPath)
+			recovered = append(recovered, OrphanRecording{
+				AudioPath: finalPath,
+				StartedAt: earliest,
+			})
+		}
+	}
+
+	return recovered, warnings
 }
 
 // Discard stops recording and deletes all temporary audio files.
